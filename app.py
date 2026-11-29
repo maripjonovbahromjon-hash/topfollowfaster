@@ -5,6 +5,7 @@ import secrets
 import smtplib
 import sqlite3
 import time
+import asyncio
 import urllib.parse
 import urllib.request
 from datetime import timedelta
@@ -13,14 +14,18 @@ from functools import wraps
 from flask import Flask, request, session, redirect, url_for, render_template_string, flash, send_from_directory
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
+from pyrogram import Client
+from pyrogram.errors import SessionPasswordNeeded
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "topfollowfaster_super_secret_key_2026")
 app.permanent_session_lifetime = timedelta(days=10)
 
+
 @app.before_request
 def make_session_permanent():
     session.permanent = True
+
 
 RECEIPT_UPLOAD_DIR = os.path.join("static", "receipts")
 ALLOWED_RECEIPT_EXTS = {"png", "jpg", "jpeg", "webp", "pdf"}
@@ -44,7 +49,9 @@ CONFIG = {
     "RESEND_API_KEY": os.environ.get("RESEND_API_KEY", ""),
     "GOOGLE_CLIENT_ID": os.environ.get("GOOGLE_CLIENT_ID", ""),
     "GOOGLE_CLIENT_SECRET": os.environ.get("GOOGLE_CLIENT_SECRET", ""),
-    "DB_NAME": "topfollowfaster.db"
+    "TG_API_ID": int(os.environ.get("TG_API_ID", "0") or "0"),
+    "TG_API_HASH": os.environ.get("TG_API_HASH", ""),
+    "DB_NAME": "topfollowfaster.db",
 }
 
 PLATFORMS = [
@@ -55,13 +62,16 @@ PLATFORMS = [
 ]
 PLATFORM_DICT = dict(PLATFORMS)
 
+
 def get_db():
     conn = sqlite3.connect(CONFIG["DB_NAME"])
     conn.row_factory = sqlite3.Row
     return conn
 
+
 def generate_quick_token():
     return secrets.token_urlsafe(12)
+
 
 def seed_initial_tasks(c, admin_id):
     existing = c.execute("SELECT COUNT(*) FROM tasks WHERE status = 'active'").fetchone()[0]
@@ -75,16 +85,21 @@ def seed_initial_tasks(c, admin_id):
         (admin_id, "telegram_group", "Telegram muhokama guruhiga qo'shiling", "https://t.me/telegram", 500),
     ]
     for owner_id, platform, title, link, target_count in sample_tasks:
-        c.execute("""
+        c.execute(
+            """
             INSERT INTO tasks (owner_id, platform, title, link, target_count, price_per_action, reward_per_action, status)
             VALUES (?, ?, ?, ?, ?, ?, ?, 'active')
-        """, (owner_id, platform, title, link, target_count, CONFIG["ADVERTISER_PRICE"], CONFIG["WORKER_REWARD"]))
+            """,
+            (owner_id, platform, title, link, target_count, CONFIG["ADVERTISER_PRICE"], CONFIG["WORKER_REWARD"]),
+        )
+
 
 def init_db():
     conn = get_db()
     c = conn.cursor()
 
-    c.execute("""
+    c.execute(
+        """
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT UNIQUE NOT NULL,
@@ -98,6 +113,8 @@ def init_db():
             ig_link TEXT DEFAULT '',
             yt_nick TEXT DEFAULT '',
             tg_nick TEXT DEFAULT '',
+            tg_phone TEXT DEFAULT '',
+            tg_session_string TEXT DEFAULT '',
             reset_code TEXT DEFAULT '',
             reset_expires INTEGER DEFAULT 0,
             work_balance INTEGER DEFAULT 0,
@@ -106,9 +123,11 @@ def init_db():
             is_banned INTEGER DEFAULT 0,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
-    """)
+        """
+    )
 
-    c.execute("""
+    c.execute(
+        """
         CREATE TABLE IF NOT EXISTS tasks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             owner_id INTEGER NOT NULL,
@@ -122,9 +141,11 @@ def init_db():
             status TEXT DEFAULT 'active',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
-    """)
+        """
+    )
 
-    c.execute("""
+    c.execute(
+        """
         CREATE TABLE IF NOT EXISTS completions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
@@ -133,9 +154,11 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(user_id, task_id)
         )
-    """)
+        """
+    )
 
-    c.execute("""
+    c.execute(
+        """
         CREATE TABLE IF NOT EXISTS transactions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
@@ -147,23 +170,29 @@ def init_db():
             status TEXT DEFAULT 'pending',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
-    """)
+        """
+    )
 
-    c.execute("""
+    c.execute(
+        """
         CREATE TABLE IF NOT EXISTS notifications (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             message TEXT NOT NULL,
             task_id INTEGER DEFAULT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
-    """)
+        """
+    )
 
     admin = c.execute("SELECT id FROM users WHERE username = ?", (CONFIG["ADMIN_USER"],)).fetchone()
     if not admin:
-        cur = c.execute("""
+        cur = c.execute(
+            """
             INSERT INTO users (username, email, password_hash, quick_token, ad_balance, is_admin)
             VALUES (?, ?, ?, ?, ?, 1)
-        """, (CONFIG["ADMIN_USER"], CONFIG["ADMIN_EMAIL"], generate_password_hash(CONFIG["ADMIN_PASS"]), generate_quick_token(), 10000))
+            """,
+            (CONFIG["ADMIN_USER"], CONFIG["ADMIN_EMAIL"], generate_password_hash(CONFIG["ADMIN_PASS"]), generate_quick_token(), 10000),
+        )
         admin_id = cur.lastrowid
     else:
         admin_id = admin["id"]
@@ -173,6 +202,7 @@ def init_db():
     conn.commit()
     conn.close()
 
+
 def is_user_admin(user):
     if not user:
         return False
@@ -181,10 +211,12 @@ def is_user_admin(user):
         return True
     return bool(user["is_admin"]) and user["username"] == CONFIG["ADMIN_USER"]
 
+
 def allowed_receipt(filename):
     if not filename or "." not in filename:
         return False
     return filename.rsplit(".", 1)[1].lower() in ALLOWED_RECEIPT_EXTS
+
 
 def parse_ig_link_or_nick(raw_value):
     val = (raw_value or "").strip()
@@ -200,6 +232,108 @@ def parse_ig_link_or_nick(raw_value):
     nick = val.lstrip("@").strip().lower()
     return nick, f"https://www.instagram.com/{nick}/"
 
+
+def extract_tg_chat(link):
+    val = (link or "").strip()
+    if not val:
+        return ""
+    if val.startswith("@"):
+        return val.lstrip("@").strip()
+    if val.startswith("http://") or val.startswith("https://"):
+        parsed = urllib.parse.urlparse(val)
+        parts = [p for p in parsed.path.split("/") if p]
+        if parts:
+            if parts[0] == "joinchat" and len(parts) > 1:
+                return f"https://t.me/joinchat/{parts[1]}"
+            if parts[0].startswith("+"):
+                return f"https://t.me/{parts[0]}"
+            return parts[0].lstrip("@").strip()
+    return val.lstrip("@").strip()
+
+
+async def _tg_send_code_async(phone):
+    client = Client(
+        name=":memory:",
+        api_id=CONFIG["TG_API_ID"],
+        api_hash=CONFIG["TG_API_HASH"],
+        in_memory=True,
+    )
+    await client.connect()
+    sent = await client.send_code(phone)
+    temp_session = await client.export_session_string()
+    await client.disconnect()
+    return sent.phone_code_hash, temp_session
+
+
+async def _tg_sign_in_async(phone, phone_code_hash, code, temp_session, password=""):
+    client = Client(
+        name=":memory:",
+        api_id=CONFIG["TG_API_ID"],
+        api_hash=CONFIG["TG_API_HASH"],
+        session_string=temp_session,
+        in_memory=True,
+    )
+    await client.connect()
+    try:
+        await client.sign_in(phone, phone_code_hash, code)
+    except SessionPasswordNeeded:
+        if not password:
+            await client.disconnect()
+            return False, "2FA parol talab qilinadi!", ""
+        await client.check_password(password)
+    me = await client.get_me()
+    session_str = await client.export_session_string()
+    username_display = f"@{me.username}" if me.username else (me.first_name or str(me.id))
+    await client.disconnect()
+    return True, username_display, session_str
+
+
+async def _tg_check_membership_async(session_string, chat_target):
+    client = Client(
+        name=":memory:",
+        api_id=CONFIG["TG_API_ID"],
+        api_hash=CONFIG["TG_API_HASH"],
+        session_string=session_string,
+        in_memory=True,
+    )
+    async with client:
+        me = await client.get_me()
+        chat = await client.get_chat(chat_target)
+        try:
+            member = await client.get_chat_member(chat.id, me.id)
+            if member is not None:
+                return True
+        except Exception:
+            pass
+        try:
+            async for m in client.get_chat_members(chat.id):
+                if m.user and m.user.id == me.id:
+                    return True
+        except Exception:
+            return False
+    return False
+
+
+def run_async(coro):
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
+
+
+def verify_telegram_membership(session_string, task_link):
+    if not session_string or not CONFIG["TG_API_ID"] or not CONFIG["TG_API_HASH"]:
+        return False
+    chat_target = extract_tg_chat(task_link)
+    if not chat_target:
+        return False
+    try:
+        return run_async(_tg_check_membership_async(session_string, chat_target))
+    except Exception:
+        return False
+
+
 def to_web_url(raw_url):
     u = (raw_url or "").strip()
     if not u:
@@ -208,7 +342,11 @@ def to_web_url(raw_url):
         return u
     return "https://" + u.lstrip("/")
 
-def verify_account_exists(platform, account_handle):
+
+def verify_account_exists(platform, account_handle, user=None, task_link=""):
+    if platform in ("telegram_group", "telegram_channel"):
+        session_str = (user["tg_session_string"] if user and "tg_session_string" in user.keys() else "") or ""
+        return verify_telegram_membership(session_str, task_link)
     clean = (account_handle or "").lstrip("@").strip().lower()
     if not clean:
         return False
@@ -217,13 +355,14 @@ def verify_account_exists(platform, account_handle):
             url = f"https://www.instagram.com/{urllib.parse.quote(clean)}/"
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36"}
+                headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36"},
             )
             with urllib.request.urlopen(req, timeout=8) as resp:
                 return resp.status == 200
         except Exception:
             return True
     return True
+
 
 def send_reset_email(to_email, code):
     subject = f"{CONFIG['SITE_NAME']} — Parolni tiklash kodi: {code}"
@@ -269,6 +408,7 @@ def send_reset_email(to_email, code):
     except Exception as e:
         return False, f"SMTP xatosi: {e}"
 
+
 def login_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
@@ -281,7 +421,9 @@ def login_required(f):
             session.clear()
             return redirect(url_for("login"))
         return f(user, *args, **kwargs)
+
     return decorated
+
 
 def admin_required(f):
     @wraps(f)
@@ -294,7 +436,9 @@ def admin_required(f):
         if not is_user_admin(user):
             return redirect(url_for("dashboard"))
         return f(user, *args, **kwargs)
+
     return decorated
+
 
 BASE_HTML = """
 <!DOCTYPE html>
@@ -334,6 +478,7 @@ BASE_HTML = """
                 <a href="{{ url_for('earn') }}">Pul ishlash (+{{ config.WORKER_REWARD }})</a>
                 <a href="{{ url_for('advertise') }}">Buyurtma ({{ config.ADVERTISER_PRICE }})</a>
                 <a href="{{ url_for('wallet') }}">Hamyon</a>
+                <a href="{{ url_for('tg_connect') }}">TG Akkaunt</a>
                 <a href="{{ url_for('profile') }}">Akkaunt</a>
                 {% if show_admin %}<a href="{{ url_for('admin_panel') }}">Admin</a>{% endif %}
                 <a href="{{ url_for('logout') }}" style="color:#f87171;">Chiqish</a>
@@ -357,6 +502,7 @@ BASE_HTML = """
 </html>
 """
 
+
 def render_page(html_body, user=None, **kwargs):
     show_admin = is_user_admin(user)
     inner = render_template_string(
@@ -367,22 +513,26 @@ def render_page(html_body, user=None, **kwargs):
         platforms=PLATFORMS,
         platform_dict=PLATFORM_DICT,
         to_web_url=to_web_url,
-        **kwargs
+        **kwargs,
     )
     return render_template_string(BASE_HTML, content=inner, user=user, show_admin=show_admin, config=CONFIG)
+
 
 @app.route("/")
 def index():
     if "user_id" in session:
         return redirect(url_for("dashboard"))
-    return render_page("""
+    return render_page(
+        """
         <div class="card" style="text-align:center; padding:36px;">
             <h1>{{ config.SITE_NAME }}</h1>
             <p style="color:#94a3b8;">Vazifalarni sayt orqali bajaring va balansga pul ishlang.</p>
             <a href="{{ url_for('login') }}" class="btn btn-primary">Kirish</a>
             <a href="{{ url_for('register') }}" class="btn btn-success">Ro'yxatdan o'tish</a>
         </div>
-    """)
+        """
+    )
+
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
@@ -406,13 +556,14 @@ def register():
         is_adm = 1 if email == CONFIG["ADMIN_EMAIL"].lower() else 0
         cur = conn.execute(
             "INSERT INTO users (username, email, quick_token, password_hash, is_admin) VALUES (?, ?, ?, ?, ?)",
-            (username, email, generate_quick_token(), generate_password_hash(password), is_adm)
+            (username, email, generate_quick_token(), generate_password_hash(password), is_adm),
         )
         conn.commit()
         conn.close()
         session["user_id"] = cur.lastrowid
         return redirect(url_for("dashboard"))
-    return render_page("""
+    return render_page(
+        """
         <div class="card" style="max-width:420px; margin:0 auto;">
             <h2>Ro'yxatdan o'tish</h2>
             <form method="POST">
@@ -421,7 +572,9 @@ def register():
                 <button class="btn btn-primary" style="width:100%;">Ro'yxatdan o'tish</button>
             </form>
         </div>
-    """)
+        """
+    )
+
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
@@ -435,7 +588,8 @@ def login():
             session["user_id"] = user["id"]
             return redirect(url_for("dashboard"))
         flash("Email yoki parol noto'g'ri!", "danger")
-    return render_page("""
+    return render_page(
+        """
         <div class="card" style="max-width:420px; margin:0 auto;">
             <h2>Kirish</h2>
             <form method="POST">
@@ -445,7 +599,9 @@ def login():
             </form>
             <div style="margin-top:12px;"><a href="{{ url_for('forgot_password') }}" style="color:#fbbf24;">Parolni unutdingizmi?</a></div>
         </div>
-    """)
+        """
+    )
+
 
 @app.route("/forgot-password", methods=["GET", "POST"])
 def forgot_password():
@@ -465,7 +621,8 @@ def forgot_password():
         session["reset_email"] = email
         flash(msg, "success" if ok else "danger")
         return redirect(url_for("reset_password"))
-    return render_page("""
+    return render_page(
+        """
         <div class="card" style="max-width:420px; margin:0 auto;">
             <h2>Parolni tiklash</h2>
             <form method="POST">
@@ -473,7 +630,9 @@ def forgot_password():
                 <button class="btn btn-primary" style="width:100%;">Kod yuborish</button>
             </form>
         </div>
-    """)
+        """
+    )
+
 
 @app.route("/reset-password", methods=["GET", "POST"])
 def reset_password():
@@ -493,7 +652,8 @@ def reset_password():
         conn.close()
         flash("Parol yangilandi!", "success")
         return redirect(url_for("login"))
-    return render_page("""
+    return render_page(
+        """
         <div class="card" style="max-width:420px; margin:0 auto;">
             <h2>Yangi parol</h2>
             <form method="POST">
@@ -503,12 +663,16 @@ def reset_password():
                 <button class="btn btn-success" style="width:100%;">Saqlash</button>
             </form>
         </div>
-    """, saved_email=saved_email)
+        """,
+        saved_email=saved_email,
+    )
+
 
 @app.route("/logout")
 def logout():
     session.clear()
     return redirect(url_for("index"))
+
 
 @app.route("/dashboard")
 @login_required
@@ -516,12 +680,16 @@ def dashboard(user):
     conn = get_db()
     notifs = conn.execute("SELECT * FROM notifications ORDER BY id DESC LIMIT 5").fetchall()
     conn.close()
-    return render_page("""
+    tg_status = user["tg_nick"] if user["tg_session_string"] else "Ulanmagan"
+    return render_page(
+        """
         <div class="card">
             <h2>Salom, {{ user.username }}!</h2>
             <p>Ishlangan balans: <b>{{ user.work_balance }} so'm</b> | Reklama balansi: <b>{{ user.ad_balance }} so'm</b></p>
+            <p>Telegram akkaunt: <b>{{ tg_status }}</b></p>
             <a href="{{ url_for('earn') }}" class="btn btn-success">Pul ishlash</a>
             <a href="{{ url_for('advertise') }}" class="btn btn-primary">Buyurtma berish</a>
+            <a href="{{ url_for('tg_connect') }}" class="btn btn-primary">TG Akkaunt ulash</a>
         </div>
         {% if notifs %}
         <div class="card">
@@ -529,7 +697,118 @@ def dashboard(user):
             {% for n in notifs %}<div class="notif-item">{{ n.message }}</div>{% endfor %}
         </div>
         {% endif %}
-    """, user=user, notifs=notifs)
+        """,
+        user=user,
+        notifs=notifs,
+        tg_status=tg_status,
+    )
+
+
+@app.route("/tg-connect", methods=["GET", "POST"])
+@login_required
+def tg_connect(user):
+    if not CONFIG["TG_API_ID"] or not CONFIG["TG_API_HASH"]:
+        flash("Serverda TG_API_ID va TG_API_HASH sozlanmagan!", "danger")
+        return redirect(url_for("dashboard"))
+
+    if request.method == "POST":
+        step = request.form.get("step", "send_code")
+        if step == "disconnect":
+            conn = get_db()
+            conn.execute("UPDATE users SET tg_phone='', tg_session_string='', tg_nick='' WHERE id=?", (user["id"],))
+            conn.commit()
+            conn.close()
+            session.pop("tg_login_data", None)
+            flash("Telegram akkaunt uzildi!", "info")
+            return redirect(url_for("tg_connect"))
+
+        if step == "send_code":
+            phone = request.form.get("phone", "").strip()
+            if not phone:
+                flash("Telefon raqamni kiriting (+998...)", "danger")
+                return redirect(url_for("tg_connect"))
+            try:
+                phone_code_hash, temp_session = run_async(_tg_send_code_async(phone))
+                session["tg_login_data"] = {
+                    "phone": phone,
+                    "phone_code_hash": phone_code_hash,
+                    "temp_session": temp_session,
+                }
+                flash("Telegram'ga tasdiqlash kodi yuborildi!", "success")
+            except Exception as e:
+                flash(f"Kod yuborishda xato: {e}", "danger")
+            return redirect(url_for("tg_connect"))
+
+        if step == "verify_code":
+            code = request.form.get("code", "").strip()
+            password_2fa = request.form.get("password_2fa", "").strip()
+            login_data = session.get("tg_login_data") or {}
+            if not login_data.get("phone") or not login_data.get("phone_code_hash"):
+                flash("Avval telefon raqam orqali kod yuboring!", "danger")
+                return redirect(url_for("tg_connect"))
+            try:
+                ok, info_or_err, session_str = run_async(
+                    _tg_sign_in_async(
+                        login_data["phone"],
+                        login_data["phone_code_hash"],
+                        code,
+                        login_data["temp_session"],
+                        password_2fa,
+                    )
+                )
+                if not ok:
+                    flash(info_or_err, "danger")
+                    return redirect(url_for("tg_connect"))
+                conn = get_db()
+                conn.execute(
+                    "UPDATE users SET tg_phone=?, tg_session_string=?, tg_nick=? WHERE id=?",
+                    (login_data["phone"], session_str, info_or_err, user["id"]),
+                )
+                conn.commit()
+                conn.close()
+                session.pop("tg_login_data", None)
+                flash(f"Telegram akkaunt ulandi: {info_or_err}", "success")
+            except Exception as e:
+                flash(f"Kirishda xato: {e}", "danger")
+            return redirect(url_for("tg_connect"))
+
+    pending_login = session.get("tg_login_data")
+    return render_page(
+        """
+        <div class="card" style="max-width:480px; margin:0 auto;">
+            <h2>Telegram Akkauntni Ulash</h2>
+            <p style="color:#94a3b8;">
+                Ulangan Telegram akkauntingiz orqali sayt guruh yoki kanalga qo‘shilganingizni tekshiradi.
+            </p>
+            {% if user.tg_session_string %}
+                <div class="alert alert-success">Ulangan akkaunt: <b>{{ user.tg_nick or user.tg_phone }}</b></div>
+                <form method="POST">
+                    <input type="hidden" name="step" value="disconnect">
+                    <button class="btn btn-danger">Akkauntni uzish</button>
+                </form>
+            {% else %}
+                <form method="POST">
+                    <input type="hidden" name="step" value="send_code">
+                    <label>Telefon raqam (+998...)</label>
+                    <input type="text" name="phone" value="{{ pending_login.phone if pending_login else user.tg_phone }}" placeholder="+998901234567" required>
+                    <button class="btn btn-primary" style="width:100%;">Kod yuborish</button>
+                </form>
+                <hr style="border-color:rgba(148,163,184,0.2); margin:18px 0;">
+                <form method="POST">
+                    <input type="hidden" name="step" value="verify_code">
+                    <label>Telegram tasdiqlash kodi</label>
+                    <input type="text" name="code" placeholder="12345" required>
+                    <label>2FA parol (agar yoqilgan bo'lsa)</label>
+                    <input type="password" name="password_2fa" placeholder="Ixtiyoriy">
+                    <button class="btn btn-success" style="width:100%;">Akkauntni ulash</button>
+                </form>
+            {% endif %}
+        </div>
+        """,
+        user=user,
+        pending_login=pending_login,
+    )
+
 
 @app.route("/profile", methods=["GET", "POST"])
 @login_required
@@ -540,14 +819,15 @@ def profile(user):
         conn = get_db()
         conn.execute(
             "UPDATE users SET ig_link=?, ig_nick=? WHERE id=?",
-            (full_link, ("@" + nick) if nick else "", user["id"])
+            (full_link, ("@" + nick) if nick else "", user["id"]),
         )
         conn.commit()
         conn.close()
         flash("Instagram akkaunt ma'lumoti saqlandi!", "success")
         return redirect(url_for("profile"))
 
-    return render_page("""
+    return render_page(
+        """
         <div class="card">
             <h2>Instagram Akkaunt</h2>
             <p style="color:#94a3b8;">Vazifalarni tekshirish uchun foydalanadigan Instagram username yoki havolangizni kiriting.</p>
@@ -557,21 +837,28 @@ def profile(user):
                 <button class="btn btn-success">Saqlash</button>
             </form>
         </div>
-    """, user=user)
+        """,
+        user=user,
+    )
+
 
 @app.route("/earn")
 @login_required
 def earn(user):
     conn = get_db()
-    tasks = conn.execute("""
+    tasks = conn.execute(
+        """
         SELECT * FROM tasks
         WHERE status='active' AND completed_count < target_count
           AND id NOT IN (SELECT task_id FROM completions WHERE user_id=?)
         ORDER BY id DESC
-    """, (user["id"],)).fetchall()
+        """,
+        (user["id"],),
+    ).fetchall()
     notifs = conn.execute("SELECT * FROM notifications ORDER BY id DESC LIMIT 4").fetchall()
     conn.close()
-    return render_page("""
+    return render_page(
+        """
         {% if notifs %}
         <div class="card">
             <h3>Yangi reklama zayavkalari</h3>
@@ -594,7 +881,12 @@ def earn(user):
             <p style="color:#94a3b8;">Hozircha vazifalar yo'q.</p>
             {% endfor %}
         </div>
-    """, user=user, tasks=tasks, notifs=notifs)
+        """,
+        user=user,
+        tasks=tasks,
+        notifs=notifs,
+    )
+
 
 @app.route("/start_task/<int:task_id>", methods=["POST"])
 @login_required
@@ -603,6 +895,7 @@ def start_task(user, task_id):
     started[str(task_id)] = time.time()
     session["started_tasks"] = started
     return {"ok": True}
+
 
 @app.route("/verify_task/<int:task_id>", methods=["GET", "POST"])
 @login_required
@@ -615,24 +908,31 @@ def consent_verify(user, task_id):
         return redirect(url_for("earn"))
 
     if request.method == "POST":
-        raw_ig = request.form.get("ig_link", "").strip() or (user["ig_link"] or user["ig_nick"] or "")
-        nick, full_link = parse_ig_link_or_nick(raw_ig)
-
-        if not nick:
-            conn.close()
-            flash("Tasdiqlash uchun Instagram username yoki havolangizni kiriting!", "danger")
-            return redirect(url_for("consent_verify", task_id=task_id))
-
-        conn.execute(
-            "UPDATE users SET ig_link=?, ig_nick=? WHERE id=?",
-            (full_link, "@" + nick, user["id"])
-        )
-        conn.commit()
-
-        if not verify_account_exists(task["platform"], nick):
-            conn.close()
-            flash("Akkaunt tekshiruvdan o'tmadi!", "danger")
-            return redirect(url_for("earn"))
+        if task["platform"] in ("telegram_group", "telegram_channel"):
+            if not user["tg_session_string"]:
+                conn.close()
+                flash("Avval Telegram akkauntingizni ulang!", "danger")
+                return redirect(url_for("tg_connect"))
+            if not verify_account_exists(task["platform"], user["tg_nick"], user=user, task_link=task["link"]):
+                conn.close()
+                flash("Ulangan Telegram akkauntingiz guruh yoki kanalda topilmadi!", "danger")
+                return redirect(url_for("earn"))
+        else:
+            raw_ig = request.form.get("ig_link", "").strip() or (user["ig_link"] or user["ig_nick"] or "")
+            nick, full_link = parse_ig_link_or_nick(raw_ig)
+            if not nick:
+                conn.close()
+                flash("Tasdiqlash uchun Instagram username yoki havolangizni kiriting!", "danger")
+                return redirect(url_for("consent_verify", task_id=task_id))
+            conn.execute(
+                "UPDATE users SET ig_link=?, ig_nick=? WHERE id=?",
+                (full_link, "@" + nick, user["id"]),
+            )
+            conn.commit()
+            if not verify_account_exists(task["platform"], nick, user=user, task_link=task["link"]):
+                conn.close()
+                flash("Akkaunt tekshiruvdan o'tmadi!", "danger")
+                return redirect(url_for("earn"))
 
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -650,20 +950,33 @@ def consent_verify(user, task_id):
         return redirect(url_for("earn"))
 
     conn.close()
-    return render_page("""
+    is_tg_task = task["platform"] in ("telegram_group", "telegram_channel")
+    return render_page(
+        """
         <div class="card" style="max-width:480px; margin:0 auto;">
-            <h2>Akkaunt Orqali Tasdiqlash</h2>
+            <h2>Vazifani Tasdiqlash</h2>
             <p style="color:#94a3b8;">
                 Vazifa: <b>{{ task.title }}</b><br>
-                Sahifaga obuna bo‘lgan akkauntingiz username yoki havolasini ko‘rsating.
+                {% if is_tg_task %}
+                    Ulangan Telegram akkauntingiz (<b>{{ user.tg_nick or 'Ulanmagan' }}</b>) orqali guruh/kanalga qo‘shilganingiz tekshiriladi.
+                {% else %}
+                    Sahifaga obuna bo‘lgan akkauntingiz username yoki havolasini ko‘rsating.
+                {% endif %}
             </p>
             <form method="POST">
-                <label>Sizning Instagram username yoki havolangiz</label>
-                <input type="text" name="ig_link" value="{{ user.ig_link or user.ig_nick }}" required placeholder="https://www.instagram.com/username/">
+                {% if not is_tg_task %}
+                    <label>Sizning Instagram username yoki havolangiz</label>
+                    <input type="text" name="ig_link" value="{{ user.ig_link or user.ig_nick }}" required placeholder="https://www.instagram.com/username/">
+                {% endif %}
                 <button class="btn btn-success" style="width:100%;">Tasdiqlash</button>
             </form>
         </div>
-    """, user=user, task=task)
+        """,
+        user=user,
+        task=task,
+        is_tg_task=is_tg_task,
+    )
+
 
 @app.route("/advertise", methods=["GET", "POST"])
 @login_required
@@ -684,7 +997,7 @@ def advertise(user):
         conn.execute("UPDATE users SET ad_balance = ad_balance - ? WHERE id=?", (total_cost, user["id"]))
         cur = conn.execute(
             "INSERT INTO tasks (owner_id, platform, title, link, target_count, price_per_action, reward_per_action) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (user["id"], platform, title, link, count, CONFIG["ADVERTISER_PRICE"], CONFIG["WORKER_REWARD"])
+            (user["id"], platform, title, link, count, CONFIG["ADVERTISER_PRICE"], CONFIG["WORKER_REWARD"]),
         )
         conn.execute("INSERT INTO notifications (message, task_id) VALUES (?, ?)", (f"Yangi zayafka: '{title}' ({count} ta)", cur.lastrowid))
         conn.commit()
@@ -692,7 +1005,8 @@ def advertise(user):
         flash("Reklama qo'shildi va bildirishnoma yuborildi!", "success")
         return redirect(url_for("advertise"))
 
-    return render_page("""
+    return render_page(
+        """
         <div class="card">
             <h2>Buyurtma berish (Balans: {{ user.ad_balance }} so'm)</h2>
             <form method="POST">
@@ -704,7 +1018,10 @@ def advertise(user):
                 <button class="btn btn-primary">Buyurtma berish</button>
             </form>
         </div>
-    """, user=user)
+        """,
+        user=user,
+    )
+
 
 @app.route("/wallet", methods=["GET", "POST"])
 @login_required
@@ -737,7 +1054,8 @@ def wallet(user):
         conn.close()
         return redirect(url_for("wallet"))
 
-    return render_page("""
+    return render_page(
+        """
         <div class="card">
             <h3>Hisobni to'ldirish (Karta: {{ config.CARD_NUMBER }})</h3>
             <form method="POST" enctype="multipart/form-data">
@@ -756,12 +1074,16 @@ def wallet(user):
                 <button class="btn btn-success">Chiqarish</button>
             </form>
         </div>
-    """, user=user)
+        """,
+        user=user,
+    )
+
 
 @app.route("/uploads/receipts/<path:filename>")
 @login_required
 def get_receipt_file(user, filename):
     return send_from_directory(RECEIPT_UPLOAD_DIR, os.path.basename(filename))
+
 
 @app.route("/admin", methods=["GET", "POST"])
 @admin_required
@@ -785,7 +1107,8 @@ def admin_panel(user):
 
     pending = conn.execute("SELECT t.*, u.username FROM transactions t JOIN users u ON t.user_id=u.id WHERE t.status='pending'").fetchall()
     conn.close()
-    return render_page("""
+    return render_page(
+        """
         <div class="card">
             <h2>Admin panel</h2>
             {% for tx in pending %}
@@ -799,7 +1122,11 @@ def admin_panel(user):
             </div>
             {% else %}<p style="color:#94a3b8;">So'rovlar yo'q.</p>{% endfor %}
         </div>
-    """, user=user, pending=pending)
+        """,
+        user=user,
+        pending=pending,
+    )
+
 
 init_db()
 
