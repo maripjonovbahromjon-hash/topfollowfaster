@@ -775,6 +775,8 @@ def tg_connect(user):
         flash("Serverda TG_API_ID va TG_API_HASH sozlanmagan!", "danger")
         return redirect(url_for("dashboard"))
 
+    pending_login = session.get("tg_login_data") or {}
+
     if request.method == "POST":
         step = request.form.get("step", "send_code")
         if step == "disconnect":
@@ -793,27 +795,59 @@ def tg_connect(user):
                 return redirect(url_for("tg_connect"))
             try:
                 phone_code_hash = run_async(_tg_send_code_async(phone))
-                session["tg_login_data"] = {
+                login_payload = {
                     "phone": phone,
                     "phone_code_hash": phone_code_hash,
                 }
+                session["tg_login_data"] = login_payload
                 flash("Telegram'ga tasdiqlash kodi yuborildi!", "success")
+                return render_page(
+                    """
+                    <div class="card" style="max-width:480px; margin:0 auto;">
+                        <h2>Telegram Akkauntni Ulash</h2>
+                        <p style="color:#94a3b8;">
+                            <b>{{ pending_login.phone }}</b> raqamiga kod yuborildi. Kelgan kodni tezda kiriting.
+                        </p>
+                        <form method="POST">
+                            <input type="hidden" name="step" value="verify_code">
+                            <input type="hidden" name="phone" value="{{ pending_login.phone }}">
+                            <input type="hidden" name="phone_code_hash" value="{{ pending_login.phone_code_hash }}">
+                            <label>Telefon raqam</label>
+                            <input type="text" value="{{ pending_login.phone }}" disabled>
+                            <label>Telegram tasdiqlash kodi</label>
+                            <input type="text" name="code" placeholder="12345" required autofocus>
+                            <label>2FA parol (agar yoqilgan bo'lsa)</label>
+                            <input type="password" name="password_2fa" placeholder="Ixtiyoriy">
+                            <button class="btn btn-success" style="width:100%;">Akkauntni ulash</button>
+                        </form>
+                        <div style="margin-top:12px;">
+                            <a href="{{ url_for('tg_connect') }}" style="color:#94a3b8;">Raqamni o'zgartirish / Qayta kod yuborish</a>
+                        </div>
+                    </div>
+                    """,
+                    user=user,
+                    pending_login=login_payload,
+                    tg_sess="",
+                    tg_nick="",
+                    tg_phone=phone,
+                )
             except Exception as e:
                 flash(f"Kod yuborishda xato: {e}", "danger")
-            return redirect(url_for("tg_connect"))
+                return redirect(url_for("tg_connect"))
 
         if step == "verify_code":
             code = "".join(str(request.form.get("code", "")).split())
             password_2fa = request.form.get("password_2fa", "").strip()
-            login_data = session.get("tg_login_data") or {}
-            if not login_data.get("phone") or not login_data.get("phone_code_hash"):
+            phone = "".join(str(request.form.get("phone") or pending_login.get("phone") or "").split())
+            phone_code_hash = (request.form.get("phone_code_hash") or pending_login.get("phone_code_hash") or "").strip()
+            if not phone or not phone_code_hash:
                 flash("Avval telefon raqam orqali kod yuboring!", "danger")
                 return redirect(url_for("tg_connect"))
             try:
                 ok, info_or_err, session_str = run_async(
                     _tg_sign_in_async(
-                        login_data["phone"],
-                        login_data["phone_code_hash"],
+                        phone,
+                        phone_code_hash,
                         code,
                         password_2fa,
                     )
@@ -824,7 +858,7 @@ def tg_connect(user):
                 conn = get_db()
                 conn.execute(
                     "UPDATE users SET tg_phone=?, tg_session_string=?, tg_nick=? WHERE id=?",
-                    (login_data["phone"], session_str, info_or_err, user["id"]),
+                    (phone, session_str, info_or_err, user["id"]),
                 )
                 conn.commit()
                 conn.close()
@@ -834,7 +868,6 @@ def tg_connect(user):
                 flash(f"Kirishda xato: {e}", "danger")
             return redirect(url_for("tg_connect"))
 
-    pending_login = session.get("tg_login_data")
     tg_sess = row_val(user, "tg_session_string", "")
     tg_nick = row_val(user, "tg_nick", "")
     tg_phone = row_val(user, "tg_phone", "")
@@ -855,12 +888,14 @@ def tg_connect(user):
                 <form method="POST">
                     <input type="hidden" name="step" value="send_code">
                     <label>Telefon raqam (+998...)</label>
-                    <input type="text" name="phone" value="{{ pending_login.phone if pending_login else tg_phone }}" placeholder="+998901234567" required>
+                    <input type="text" name="phone" value="{{ pending_login.phone if pending_login.get('phone') else tg_phone }}" placeholder="+998901234567" required>
                     <button class="btn btn-primary" style="width:100%;">Kod yuborish</button>
                 </form>
                 <hr style="border-color:rgba(148,163,184,0.2); margin:18px 0;">
                 <form method="POST">
                     <input type="hidden" name="step" value="verify_code">
+                    <input type="hidden" name="phone" value="{{ pending_login.phone if pending_login.get('phone') else tg_phone }}">
+                    <input type="hidden" name="phone_code_hash" value="{{ pending_login.phone_code_hash if pending_login.get('phone_code_hash') else '' }}">
                     <label>Telegram tasdiqlash kodi</label>
                     <input type="text" name="code" placeholder="12345" required>
                     <label>2FA parol (agar yoqilgan bo'lsa)</label>
