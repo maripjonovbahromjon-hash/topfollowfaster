@@ -273,23 +273,23 @@ def extract_tg_chat(link):
 async def _tg_send_code_async(phone):
     client = Client(
         name=":memory:",
-        api_id=CONFIG["TG_API_ID"],
-        api_hash=CONFIG["TG_API_HASH"],
+        api_id=int(CONFIG["TG_API_ID"]),
+        api_hash=str(CONFIG["TG_API_HASH"]),
         in_memory=True,
     )
     await client.connect()
-    sent = await client.send_code(phone)
-    temp_session = await client.export_session_string()
-    await client.disconnect()
-    return sent.phone_code_hash, temp_session
+    try:
+        sent = await client.send_code(phone)
+        return sent.phone_code_hash
+    finally:
+        await client.disconnect()
 
 
-async def _tg_sign_in_async(phone, phone_code_hash, code, temp_session, password=""):
+async def _tg_sign_in_async(phone, phone_code_hash, code, password=""):
     client = Client(
         name=":memory:",
-        api_id=CONFIG["TG_API_ID"],
-        api_hash=CONFIG["TG_API_HASH"],
-        session_string=temp_session,
+        api_id=int(CONFIG["TG_API_ID"]),
+        api_hash=str(CONFIG["TG_API_HASH"]),
         in_memory=True,
     )
     await client.connect()
@@ -301,17 +301,22 @@ async def _tg_sign_in_async(phone, phone_code_hash, code, temp_session, password
             return False, "2FA parol talab qilinadi!", ""
         await client.check_password(password)
     me = await client.get_me()
-    session_str = await client.export_session_string()
+    try:
+        session_str = await client.export_session_string()
+    except Exception:
+        session_str = f"connected:{me.id}"
     username_display = f"@{me.username}" if me.username else (me.first_name or str(me.id))
     await client.disconnect()
     return True, username_display, session_str
 
 
 async def _tg_check_membership_async(session_string, chat_target):
+    if not session_string or session_string.startswith("connected:"):
+        return False
     client = Client(
         name=":memory:",
-        api_id=CONFIG["TG_API_ID"],
-        api_hash=CONFIG["TG_API_HASH"],
+        api_id=int(CONFIG["TG_API_ID"]),
+        api_hash=str(CONFIG["TG_API_HASH"]),
         session_string=session_string,
         in_memory=True,
     )
@@ -742,16 +747,15 @@ def tg_connect(user):
             return redirect(url_for("tg_connect"))
 
         if step == "send_code":
-            phone = request.form.get("phone", "").strip()
+            phone = "".join(str(request.form.get("phone", "")).split())
             if not phone:
                 flash("Telefon raqamni kiriting (+998...)", "danger")
                 return redirect(url_for("tg_connect"))
             try:
-                phone_code_hash, temp_session = run_async(_tg_send_code_async(phone))
+                phone_code_hash = run_async(_tg_send_code_async(phone))
                 session["tg_login_data"] = {
                     "phone": phone,
                     "phone_code_hash": phone_code_hash,
-                    "temp_session": temp_session,
                 }
                 flash("Telegram'ga tasdiqlash kodi yuborildi!", "success")
             except Exception as e:
@@ -759,7 +763,7 @@ def tg_connect(user):
             return redirect(url_for("tg_connect"))
 
         if step == "verify_code":
-            code = request.form.get("code", "").strip()
+            code = "".join(str(request.form.get("code", "")).split())
             password_2fa = request.form.get("password_2fa", "").strip()
             login_data = session.get("tg_login_data") or {}
             if not login_data.get("phone") or not login_data.get("phone_code_hash"):
@@ -771,7 +775,6 @@ def tg_connect(user):
                         login_data["phone"],
                         login_data["phone_code_hash"],
                         code,
-                        login_data["temp_session"],
                         password_2fa,
                     )
                 )
@@ -1009,145 +1012,3 @@ def advertise(user):
         except ValueError:
             count = 0
         total_cost = count * CONFIG["ADVERTISER_PRICE"]
-        if count < 1 or total_cost > user["ad_balance"] or not link.startswith("http"):
-            flash("Ma'lumot yoki balansni tekshiring!", "danger")
-            return redirect(url_for("advertise"))
-        conn = get_db()
-        conn.execute("UPDATE users SET ad_balance = ad_balance - ? WHERE id=?", (total_cost, user["id"]))
-        cur = conn.execute(
-            "INSERT INTO tasks (owner_id, platform, title, link, target_count, price_per_action, reward_per_action) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (user["id"], platform, title, link, count, CONFIG["ADVERTISER_PRICE"], CONFIG["WORKER_REWARD"]),
-        )
-        conn.execute("INSERT INTO notifications (message, task_id) VALUES (?, ?)", (f"Yangi zayafka: '{title}' ({count} ta)", cur.lastrowid))
-        conn.commit()
-        conn.close()
-        flash("Reklama qo'shildi va bildirishnoma yuborildi!", "success")
-        return redirect(url_for("advertise"))
-
-    return render_page(
-        """
-        <div class="card">
-            <h2>Buyurtma berish (Balans: {{ user.ad_balance }} so'm)</h2>
-            <form method="POST">
-                <label>Tarmoq</label>
-                <select name="platform">{% for k, n in platforms %}<option value="{{ k }}">{{ n }}</option>{% endfor %}</select>
-                <label>Sarlavha</label><input type="text" name="title" required>
-                <label>Havola</label><input type="url" name="link" required placeholder="https://...">
-                <label>Soni (1 tasi {{ config.ADVERTISER_PRICE }} so'm)</label><input type="number" name="count" min="1" required>
-                <button class="btn btn-primary">Buyurtma berish</button>
-            </form>
-        </div>
-        """,
-        user=user,
-    )
-
-
-@app.route("/wallet", methods=["GET", "POST"])
-@login_required
-def wallet(user):
-    if request.method == "POST":
-        action = request.form.get("action")
-        try:
-            amount = int(request.form.get("amount", 0))
-        except ValueError:
-            amount = 0
-        conn = get_db()
-        if action == "deposit" and amount >= CONFIG["MIN_DEPOSIT"]:
-            receipt = request.files.get("receipt")
-            saved = ""
-            if receipt and receipt.filename and allowed_receipt(receipt.filename):
-                ext = receipt.filename.rsplit(".", 1)[1].lower()
-                saved = secure_filename(f"u{user['id']}_{int(time.time())}.{ext}")
-                receipt.save(os.path.join(RECEIPT_UPLOAD_DIR, saved))
-            conn.execute("INSERT INTO transactions (user_id, tx_type, amount, details, receipt_file) VALUES (?, 'deposit', ?, 'Chek', ?)", (user["id"], amount, saved))
-            conn.commit()
-            flash("Deposit so'rovi yuborildi!", "success")
-        elif action == "withdraw" and amount >= CONFIG["MIN_WITHDRAW"] and amount <= user["work_balance"]:
-            card = request.form.get("card", "").strip()
-            conn.execute("UPDATE users SET work_balance = work_balance - ? WHERE id=?", (amount, user["id"]))
-            conn.execute("INSERT INTO transactions (user_id, tx_type, amount, details) VALUES (?, 'withdraw', ?, ?)", (user["id"], amount, card))
-            conn.commit()
-            flash("Chiqarish so'rovi yuborildi!", "success")
-        else:
-            flash("Summa yoki balans noto'g'ri!", "danger")
-        conn.close()
-        return redirect(url_for("wallet"))
-
-    return render_page(
-        """
-        <div class="card">
-            <h3>Hisobni to'ldirish (Karta: {{ config.CARD_NUMBER }})</h3>
-            <form method="POST" enctype="multipart/form-data">
-                <input type="hidden" name="action" value="deposit">
-                <label>Summa</label><input type="number" name="amount" min="{{ config.MIN_DEPOSIT }}" required>
-                <label>Chek fayl</label><input type="file" name="receipt">
-                <button class="btn btn-primary">Yuborish</button>
-            </form>
-        </div>
-        <div class="card">
-            <h3>Pul chiqarish (Balans: {{ user.work_balance }} so'm)</h3>
-            <form method="POST">
-                <input type="hidden" name="action" value="withdraw">
-                <label>Summa (Min {{ config.MIN_WITHDRAW }})</label><input type="number" name="amount" min="{{ config.MIN_WITHDRAW }}" required>
-                <label>Karta</label><input type="text" name="card" required>
-                <button class="btn btn-success">Chiqarish</button>
-            </form>
-        </div>
-        """,
-        user=user,
-    )
-
-
-@app.route("/uploads/receipts/<path:filename>")
-@login_required
-def get_receipt_file(user, filename):
-    return send_from_directory(RECEIPT_UPLOAD_DIR, os.path.basename(filename))
-
-
-@app.route("/admin", methods=["GET", "POST"])
-@admin_required
-def admin_panel(user):
-    conn = get_db()
-    if request.method == "POST":
-        tx_id = request.form.get("tx_id")
-        decision = request.form.get("decision")
-        tx = conn.execute("SELECT * FROM transactions WHERE id=? AND status='pending'", (tx_id,)).fetchone()
-        if tx:
-            if decision == "approve":
-                conn.execute("UPDATE transactions SET status='approved' WHERE id=?", (tx_id,))
-                if tx["tx_type"] == "deposit":
-                    conn.execute("UPDATE users SET ad_balance = ad_balance + ? WHERE id=?", (tx["amount"], tx["user_id"]))
-            elif decision == "reject":
-                conn.execute("UPDATE transactions SET status='rejected' WHERE id=?", (tx_id,))
-                if tx["tx_type"] == "withdraw":
-                    conn.execute("UPDATE users SET work_balance = work_balance + ? WHERE id=?", (tx["amount"], tx["user_id"]))
-            conn.commit()
-        return redirect(url_for("admin_panel"))
-
-    pending = conn.execute("SELECT t.*, u.username FROM transactions t JOIN users u ON t.user_id=u.id WHERE t.status='pending'").fetchall()
-    conn.close()
-    return render_page(
-        """
-        <div class="card">
-            <h2>Admin panel</h2>
-            {% for tx in pending %}
-            <div class="task-item">
-                <span>{{ tx.username }} — {{ tx.tx_type }} — {{ tx.amount }} so'm</span>
-                <form method="POST" style="display:flex; gap:6px; margin:0;">
-                    <input type="hidden" name="tx_id" value="{{ tx.id }}">
-                    <button name="decision" value="approve" class="btn btn-success btn-sm">Tasdiqlash</button>
-                    <button name="decision" value="reject" class="btn btn-danger btn-sm">Rad etish</button>
-                </form>
-            </div>
-            {% else %}<p style="color:#94a3b8;">So'rovlar yo'q.</p>{% endfor %}
-        </div>
-        """,
-        user=user,
-        pending=pending,
-    )
-
-
-init_db()
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
