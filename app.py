@@ -91,6 +91,26 @@ PLATFORMS = [
 ]
 PLATFORM_DICT = dict(PLATFORMS)
 
+_TG_LOOP = asyncio.new_event_loop()
+_PENDING_TG = {}
+
+
+def run_tg(coro):
+    return _TG_LOOP.run_until_complete(coro)
+
+
+def _cleanup_pending_tg(max_age=600):
+    now = time.time()
+    expired = [k for k, v in _PENDING_TG.items() if now - v.get("created_at", now) > max_age]
+    for k in expired:
+        item = _PENDING_TG.pop(k, None)
+        client = item.get("client") if item else None
+        if client and client.is_connected:
+            try:
+                run_tg(client.disconnect())
+            except Exception:
+                pass
+
 
 def get_db():
     conn = sqlite3.connect(CONFIG["DB_NAME"])
@@ -308,7 +328,7 @@ def extract_tg_chat(link):
     return val.lstrip("@").strip()
 
 
-async def _tg_send_code_async(phone):
+async def _start_tg_auth_session(phone):
     client = Client(
         name=":memory:",
         api_id=int(CONFIG["TG_API_ID"]),
@@ -318,34 +338,79 @@ async def _tg_send_code_async(phone):
     await client.connect()
     try:
         sent = await client.send_code(phone)
-        return sent.phone_code_hash
-    finally:
-        await client.disconnect()
-
-
-async def _tg_sign_in_async(phone, phone_code_hash, code, password=""):
-    client = Client(
-        name=":memory:",
-        api_id=int(CONFIG["TG_API_ID"]),
-        api_hash=str(CONFIG["TG_API_HASH"]),
-        in_memory=True,
-    )
-    await client.connect()
-    try:
-        await client.sign_in(phone, phone_code_hash, code)
-    except SessionPasswordNeeded:
-        if not password:
+        auth_id = secrets.token_urlsafe(16)
+        _PENDING_TG[auth_id] = {
+            "client": client,
+            "phone": phone,
+            "phone_code_hash": sent.phone_code_hash,
+            "created_at": time.time(),
+        }
+        return auth_id
+    except Exception:
+        if client.is_connected:
             await client.disconnect()
-            return False, "2FA parol talab qilinadi!", ""
-        await client.check_password(password)
-    me = await client.get_me()
+        raise
+
+
+async def _finish_tg_login(client, me):
     try:
         session_str = await client.export_session_string()
     except Exception:
         session_str = f"connected:{me.id}"
     username_display = f"@{me.username}" if me.username else (me.first_name or str(me.id))
-    await client.disconnect()
-    return True, username_display, session_str
+    if client.is_connected:
+        await client.disconnect()
+    return username_display, session_str
+
+
+async def _submit_tg_code(auth_id, code):
+    entry = _PENDING_TG.get(auth_id)
+    if not entry:
+        return "expired", "Sessiya topilmadi yoki vaqti tugagan. Qayta kod yuboring!", ""
+    client = entry["client"]
+    phone = entry["phone"]
+    phone_code_hash = entry["phone_code_hash"]
+    if not client.is_connected:
+        await client.connect()
+    try:
+        await client.sign_in(phone, phone_code_hash, code)
+        me = await client.get_me()
+        _PENDING_TG.pop(auth_id, None)
+        display, sess = await _finish_tg_login(client, me)
+        return "ok", display, sess
+    except SessionPasswordNeeded:
+        return "2fa_needed", "2FA parol talab qilinadi.", ""
+    except Exception:
+        _PENDING_TG.pop(auth_id, None)
+        if client.is_connected:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+        raise
+
+
+async def _submit_tg_2fa(auth_id, password):
+    entry = _PENDING_TG.get(auth_id)
+    if not entry:
+        return "expired", "Sessiya topilmadi yoki vaqti tugagan. Qayta kod yuboring!", ""
+    client = entry["client"]
+    if not client.is_connected:
+        await client.connect()
+    try:
+        await client.check_password(password)
+        me = await client.get_me()
+        _PENDING_TG.pop(auth_id, None)
+        display, sess = await _finish_tg_login(client, me)
+        return "ok", display, sess
+    except Exception:
+        _PENDING_TG.pop(auth_id, None)
+        if client.is_connected:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+        raise
 
 
 async def _tg_check_membership_async(session_string, chat_target):
@@ -376,14 +441,6 @@ async def _tg_check_membership_async(session_string, chat_target):
     return False
 
 
-def run_async(coro):
-    loop = asyncio.new_event_loop()
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        loop.close()
-
-
 def verify_telegram_membership(session_string, task_link):
     if not session_string or not CONFIG["TG_API_ID"] or not CONFIG["TG_API_HASH"]:
         return False
@@ -391,7 +448,7 @@ def verify_telegram_membership(session_string, task_link):
     if not chat_target:
         return False
     try:
-        return run_async(_tg_check_membership_async(session_string, chat_target))
+        return run_tg(_tg_check_membership_async(session_string, chat_target))
     except Exception:
         return False
 
@@ -768,6 +825,16 @@ def dashboard(user):
     )
 
 
+def _save_connected_tg(user_id, phone, display_name, session_str):
+    conn = get_db()
+    conn.execute(
+        "UPDATE users SET tg_phone=?, tg_session_string=?, tg_nick=? WHERE id=?",
+        (phone, session_str, display_name, user_id),
+    )
+    conn.commit()
+    conn.close()
+
+
 @app.route("/tg-connect", methods=["GET", "POST"])
 @login_required
 def tg_connect(user):
@@ -775,16 +842,16 @@ def tg_connect(user):
         flash("Serverda TG_API_ID va TG_API_HASH sozlanmagan!", "danger")
         return redirect(url_for("dashboard"))
 
-    pending_login = session.get("tg_login_data") or {}
+    _cleanup_pending_tg()
 
     if request.method == "POST":
         step = request.form.get("step", "send_code")
+
         if step == "disconnect":
             conn = get_db()
             conn.execute("UPDATE users SET tg_phone='', tg_session_string='', tg_nick='' WHERE id=?", (user["id"],))
             conn.commit()
             conn.close()
-            session.pop("tg_login_data", None)
             flash("Telegram akkaunt uzildi!", "info")
             return redirect(url_for("tg_connect"))
 
@@ -794,78 +861,83 @@ def tg_connect(user):
                 flash("Telefon raqamni kiriting (+998...)", "danger")
                 return redirect(url_for("tg_connect"))
             try:
-                phone_code_hash = run_async(_tg_send_code_async(phone))
-                login_payload = {
-                    "phone": phone,
-                    "phone_code_hash": phone_code_hash,
-                }
-                session["tg_login_data"] = login_payload
-                flash("Telegram'ga tasdiqlash kodi yuborildi!", "success")
+                auth_id = run_tg(_start_tg_auth_session(phone))
+                flash("Telegram'ga tasdiqlash kodi yuborildi! Kodni kiriting.", "success")
                 return render_page(
                     """
                     <div class="card" style="max-width:480px; margin:0 auto;">
-                        <h2>Telegram Akkauntni Ulash</h2>
-                        <p style="color:#94a3b8;">
-                            <b>{{ pending_login.phone }}</b> raqamiga kod yuborildi. Kelgan kodni tezda kiriting.
-                        </p>
+                        <h2>Tasdiqlash Kodini Kiriting</h2>
+                        <p style="color:#94a3b8;"><b>{{ phone }}</b> raqamiga yuborilgan kodni kiriting.</p>
                         <form method="POST">
                             <input type="hidden" name="step" value="verify_code">
-                            <input type="hidden" name="phone" value="{{ pending_login.phone }}">
-                            <input type="hidden" name="phone_code_hash" value="{{ pending_login.phone_code_hash }}">
-                            <label>Telefon raqam</label>
-                            <input type="text" value="{{ pending_login.phone }}" disabled>
+                            <input type="hidden" name="auth_id" value="{{ auth_id }}">
                             <label>Telegram tasdiqlash kodi</label>
                             <input type="text" name="code" placeholder="12345" required autofocus>
-                            <label>2FA parol (agar yoqilgan bo'lsa)</label>
-                            <input type="password" name="password_2fa" placeholder="Ixtiyoriy">
-                            <button class="btn btn-success" style="width:100%;">Akkauntni ulash</button>
+                            <button class="btn btn-success" style="width:100%;">Kodni tasdiqlash</button>
                         </form>
-                        <div style="margin-top:12px;">
-                            <a href="{{ url_for('tg_connect') }}" style="color:#94a3b8;">Raqamni o'zgartirish / Qayta kod yuborish</a>
-                        </div>
+                        <div style="margin-top:12px;"><a href="{{ url_for('tg_connect') }}" style="color:#94a3b8;">Boshqa raqam kiritish</a></div>
                     </div>
                     """,
                     user=user,
-                    pending_login=login_payload,
-                    tg_sess="",
-                    tg_nick="",
-                    tg_phone=phone,
+                    auth_id=auth_id,
+                    phone=phone,
                 )
             except Exception as e:
                 flash(f"Kod yuborishda xato: {e}", "danger")
                 return redirect(url_for("tg_connect"))
 
         if step == "verify_code":
+            auth_id = request.form.get("auth_id", "").strip()
             code = "".join(str(request.form.get("code", "")).split())
-            password_2fa = request.form.get("password_2fa", "").strip()
-            phone = "".join(str(request.form.get("phone") or pending_login.get("phone") or "").split())
-            phone_code_hash = (request.form.get("phone_code_hash") or pending_login.get("phone_code_hash") or "").strip()
-            if not phone or not phone_code_hash:
-                flash("Avval telefon raqam orqali kod yuboring!", "danger")
-                return redirect(url_for("tg_connect"))
+            entry = _PENDING_TG.get(auth_id)
+            phone = entry["phone"] if entry else ""
             try:
-                ok, info_or_err, session_str = run_async(
-                    _tg_sign_in_async(
-                        phone,
-                        phone_code_hash,
-                        code,
-                        password_2fa,
-                    )
-                )
-                if not ok:
-                    flash(info_or_err, "danger")
+                status, info, sess = run_tg(_submit_tg_code(auth_id, code))
+                if status == "ok":
+                    _save_connected_tg(user["id"], phone, info, sess)
+                    flash(f"Telegram akkaunt ulandi: {info}", "success")
                     return redirect(url_for("tg_connect"))
-                conn = get_db()
-                conn.execute(
-                    "UPDATE users SET tg_phone=?, tg_session_string=?, tg_nick=? WHERE id=?",
-                    (phone, session_str, info_or_err, user["id"]),
-                )
-                conn.commit()
-                conn.close()
-                session.pop("tg_login_data", None)
-                flash(f"Telegram akkaunt ulandi: {info_or_err}", "success")
+                if status == "2fa_needed":
+                    flash("Bu akkauntda 2FA (ikki bosqichli parol) yoqilgan. 2FA parolni kiriting.", "info")
+                    return render_page(
+                        """
+                        <div class="card" style="max-width:480px; margin:0 auto;">
+                            <h2>2FA Parolni Kiriting</h2>
+                            <p style="color:#94a3b8;"><b>{{ phone }}</b> akkauntida 2FA parol aniqlondi.</p>
+                            <form method="POST">
+                                <input type="hidden" name="step" value="verify_2fa">
+                                <input type="hidden" name="auth_id" value="{{ auth_id }}">
+                                <label>2FA parol</label>
+                                <input type="password" name="password_2fa" placeholder="2FA parolingiz" required autofocus>
+                                <button class="btn btn-success" style="width:100%;">2FA bilan ulash</button>
+                            </form>
+                            <div style="margin-top:12px;"><a href="{{ url_for('tg_connect') }}" style="color:#94a3b8;">Qaytadan boshlash</a></div>
+                        </div>
+                        """,
+                        user=user,
+                        auth_id=auth_id,
+                        phone=phone,
+                    )
+                flash(info, "danger")
+                return redirect(url_for("tg_connect"))
             except Exception as e:
-                flash(f"Kirishda xato: {e}", "danger")
+                flash(f"Kod tekshirishda xato: {e}", "danger")
+                return redirect(url_for("tg_connect"))
+
+        if step == "verify_2fa":
+            auth_id = request.form.get("auth_id", "").strip()
+            password_2fa = request.form.get("password_2fa", "").strip()
+            entry = _PENDING_TG.get(auth_id)
+            phone = entry["phone"] if entry else ""
+            try:
+                status, info, sess = run_tg(_submit_tg_2fa(auth_id, password_2fa))
+                if status == "ok":
+                    _save_connected_tg(user["id"], phone, info, sess)
+                    flash(f"Telegram akkaunt ulandi: {info}", "success")
+                else:
+                    flash(info, "danger")
+            except Exception as e:
+                flash(f"2FA tekshirishda xato: {e}", "danger")
             return redirect(url_for("tg_connect"))
 
     tg_sess = row_val(user, "tg_session_string", "")
@@ -877,6 +949,7 @@ def tg_connect(user):
             <h2>Telegram Akkauntni Ulash</h2>
             <p style="color:#94a3b8;">
                 Ulangan Telegram akkauntingiz orqali sayt guruh yoki kanalga qo‘shilganingizni tekshiradi.
+                Agar akkauntingizda 2FA yoqilgan bo‘lsa, kod kiritilgach alohida so‘raladi.
             </p>
             {% if tg_sess %}
                 <div class="alert alert-success">Ulangan akkaunt: <b>{{ tg_nick or tg_phone }}</b></div>
@@ -888,25 +961,13 @@ def tg_connect(user):
                 <form method="POST">
                     <input type="hidden" name="step" value="send_code">
                     <label>Telefon raqam (+998...)</label>
-                    <input type="text" name="phone" value="{{ pending_login.phone if pending_login.get('phone') else tg_phone }}" placeholder="+998901234567" required>
+                    <input type="text" name="phone" value="{{ tg_phone }}" placeholder="+998901234567" required>
                     <button class="btn btn-primary" style="width:100%;">Kod yuborish</button>
-                </form>
-                <hr style="border-color:rgba(148,163,184,0.2); margin:18px 0;">
-                <form method="POST">
-                    <input type="hidden" name="step" value="verify_code">
-                    <input type="hidden" name="phone" value="{{ pending_login.phone if pending_login.get('phone') else tg_phone }}">
-                    <input type="hidden" name="phone_code_hash" value="{{ pending_login.phone_code_hash if pending_login.get('phone_code_hash') else '' }}">
-                    <label>Telegram tasdiqlash kodi</label>
-                    <input type="text" name="code" placeholder="12345" required>
-                    <label>2FA parol (agar yoqilgan bo'lsa)</label>
-                    <input type="password" name="password_2fa" placeholder="Ixtiyoriy">
-                    <button class="btn btn-success" style="width:100%;">Akkauntni ulash</button>
                 </form>
             {% endif %}
         </div>
         """,
         user=user,
-        pending_login=pending_login,
         tg_sess=tg_sess,
         tg_nick=tg_nick,
         tg_phone=tg_phone,
