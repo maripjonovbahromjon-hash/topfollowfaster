@@ -33,6 +33,19 @@ def make_session_permanent():
     session.permanent = True
 
 
+def _parse_int_env(name, default=0):
+    raw = str(os.environ.get(name) or "")
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    return int(digits) if digits else default
+
+
+def _parse_str_env(name, default=""):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return "".join(str(raw).split())
+
+
 RECEIPT_UPLOAD_DIR = os.path.join("static", "receipts")
 ALLOWED_RECEIPT_EXTS = {"png", "jpg", "jpeg", "webp", "pdf"}
 os.makedirs(RECEIPT_UPLOAD_DIR, exist_ok=True)
@@ -55,8 +68,8 @@ CONFIG = {
     "RESEND_API_KEY": os.environ.get("RESEND_API_KEY", ""),
     "GOOGLE_CLIENT_ID": os.environ.get("GOOGLE_CLIENT_ID", ""),
     "GOOGLE_CLIENT_SECRET": os.environ.get("GOOGLE_CLIENT_SECRET", ""),
-    "TG_API_ID": int(os.environ.get("TG_API_ID", "0") or "0"),
-    "TG_API_HASH": os.environ.get("TG_API_HASH", ""),
+    "TG_API_ID": _parse_int_env("TG_API_ID", 0),
+    "TG_API_HASH": _parse_str_env("TG_API_HASH", ""),
     "DB_NAME": "topfollowfaster.db",
 }
 
