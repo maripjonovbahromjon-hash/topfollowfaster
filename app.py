@@ -11,6 +11,12 @@ import urllib.request
 from datetime import timedelta
 from email.mime.text import MIMEText
 from functools import wraps
+
+try:
+    asyncio.get_event_loop()
+except RuntimeError:
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
 from flask import Flask, request, session, redirect, url_for, render_template_string, flash, send_from_directory
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
