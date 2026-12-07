@@ -1,5 +1,7 @@
 import os
+import io
 import json
+import base64
 import random
 import secrets
 import smtplib
@@ -17,7 +19,13 @@ try:
 except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
-from flask import Flask, request, session, redirect, url_for, render_template_string, flash, send_from_directory
+try:
+    from PIL import Image, ImageDraw
+    HAS_PIL = True
+except Exception:
+    HAS_PIL = False
+
+from flask import Flask, Response, request, session, redirect, url_for, render_template_string, flash, send_from_directory
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from pyrogram import Client
@@ -566,6 +574,9 @@ BASE_HTML = """
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ config.SITE_NAME }}</title>
+    <link rel="manifest" href="/manifest.json">
+    <meta name="theme-color" content="#0284c7">
+    <link rel="apple-touch-icon" href="/icon-192.png">
     <style>
         body { background:#070b14; color:#f8fafc; font-family:sans-serif; margin:0; padding-bottom:40px; }
         .navbar { background:#0b1120; padding:14px 20px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; border-bottom:1px solid rgba(148,163,184,0.2); }
@@ -586,6 +597,8 @@ BASE_HTML = """
         .alert-info { background:rgba(56,189,248,0.2); color:#7dd3fc; }
         .task-item { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; padding:12px; border:1px solid rgba(148,163,184,0.2); border-radius:12px; margin-bottom:10px; }
         .notif-item { padding:10px 12px; border-radius:10px; background:rgba(56,189,248,0.12); margin-bottom:8px; font-size:13.5px; }
+        .footer { text-align:center; color:#94a3b8; font-size:13px; margin-top:24px; }
+        .footer a { color:#38bdf8; text-decoration:none; }
     </style>
 </head>
 <body>
@@ -605,6 +618,7 @@ BASE_HTML = """
                 <a href="{{ url_for('login') }}">Kirish</a>
                 <a href="{{ url_for('register') }}">Ro'yxatdan o'tish</a>
             {% endif %}
+            <a href="{{ url_for('privacy_policy') }}">Maxfiylik</a>
         </div>
     </div>
     <div class="container">
@@ -616,7 +630,17 @@ BASE_HTML = """
             {% endif %}
         {% endwith %}
         {{ content | safe }}
+        <div class="footer">
+            {{ config.SITE_NAME }} &bull; <a href="{{ url_for('privacy_policy') }}">Maxfiylik siyosati</a>
+        </div>
     </div>
+    <script>
+        if ("serviceWorker" in navigator) {
+            window.addEventListener("load", function () {
+                navigator.serviceWorker.register("/service-worker.js").catch(function () {});
+            });
+        }
+    </script>
 </body>
 </html>
 """
@@ -635,6 +659,108 @@ def render_page(html_body, user=None, **kwargs):
         **kwargs,
     )
     return render_template_string(BASE_HTML, content=inner, user=user, show_admin=show_admin, config=CONFIG)
+
+
+@app.route("/manifest.json")
+def pwa_manifest():
+    manifest_data = """{
+  "name": "TopFollowFaster",
+  "short_name": "TopFollow",
+  "description": "Ijtimoiy tarmoqlarda obuna va faollik xizmati",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#070b14",
+  "theme_color": "#0284c7",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}"""
+    return Response(manifest_data, mimetype="application/manifest+json")
+
+
+@app.route("/service-worker.js")
+def pwa_service_worker():
+    sw_code = """const CACHE_NAME = "topfollowfaster-v1";
+self.addEventListener("install", (event) => {
+  self.skipWaiting();
+});
+self.addEventListener("activate", (event) => {
+  event.waitUntil(clients.claim());
+});
+self.addEventListener("fetch", (event) => {
+  if (event.request.method !== "GET") {
+    return;
+  }
+  event.respondWith(
+    fetch(event.request).catch(() => caches.match(event.request))
+  );
+});
+"""
+    return Response(sw_code, mimetype="application/javascript")
+
+
+@app.route("/icon-<int:size>.png")
+def pwa_icon(size):
+    if size not in (192, 512):
+        size = 192
+    if HAS_PIL:
+        img = Image.new("RGB", (size, size), color=(2, 132, 199))
+        draw = ImageDraw.Draw(img)
+        pad = size // 7
+        draw.rounded_rectangle(
+            [pad, pad, size - pad, size - pad],
+            radius=size // 5,
+            fill=(7, 11, 20),
+            outline=(56, 189, 248),
+            width=max(2, size // 64),
+        )
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        buf.seek(0)
+        return Response(buf.getvalue(), mimetype="image/png")
+    fallback_png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )
+    return Response(fallback_png, mimetype="image/png")
+
+
+@app.route("/privacy")
+def privacy_policy():
+    user = None
+    if "user_id" in session:
+        conn = get_db()
+        user = conn.execute("SELECT * FROM users WHERE id = ?", (session["user_id"],)).fetchone()
+        conn.close()
+    return render_page(
+        """
+        <div class="card">
+            <h2>Maxfiylik siyosati (Privacy Policy)</h2>
+            <p style="color:#cbd5e1;">
+                <b>{{ config.SITE_NAME }}</b> foydalanuvchilarga vazifalar bajarish, buyurtma joylashtirish va balansni boshqarish imkonini beradi.
+            </p>
+            <p style="color:#94a3b8;">
+                <b>Yig'iladigan ma'lumotlar:</b> email/foydalanuvchi nomi, ixtiyoriy ijtimoiy tarmoq ma'lumotlari, balans holati hamda hisob-kitob so'rovlari.
+            </p>
+            <p style="color:#94a3b8;">
+                <b>Xavfsizlik:</b> foydalanuvchi ma'lumotlari uchinchi shaxslarga sotilmaydi va faqat xizmat ishlashi uchun qo'llaniladi.
+            </p>
+        </div>
+        """,
+        user=user,
+    )
 
 
 @app.route("/")
