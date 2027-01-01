@@ -513,3 +513,497 @@ def verify_account_exists(platform, account_handle, user=None, task_link=""):
 
 
 def send_reset_email(to_email, code):
+subject = f"{CONFIG['SITE_NAME']} — Parolni tiklash kodi: {code}"
+    body_text = f"Tasdiqlash kodingiz: {code} (10 daqiqa amal qiladi)."
+
+    brevo_key = (os.environ.get("BREVO_API_KEY") or CONFIG["BREVO_API_KEY"] or "").strip()
+    sender_email = (os.environ.get("SMTP_EMAIL") or CONFIG["SMTP_EMAIL"] or "no-reply@example.com").strip()
+    if brevo_key:
+        try:
+            payload = json.dumps({
+                "sender": {"name": CONFIG["SITE_NAME"], "email": sender_email},
+                "to": [{"email": to_email}],
+                "subject": subject,
+                "textContent": body_text,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                "https://api.brevo.com/v3/smtp/email",
+                data=payload,
+                headers={"accept": "application/json", "api-key": brevo_key, "content-type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if 200 <= resp.status < 300:
+                    return True, "Kod emailga yuborildi!"
+        except Exception as e:
+            return False, f"Brevo API xatosi: {e}"
+
+    smtp_email = (os.environ.get("SMTP_EMAIL") or CONFIG["SMTP_EMAIL"] or "").strip()
+    smtp_pass = (os.environ.get("SMTP_APP_PASSWORD") or CONFIG["SMTP_APP_PASSWORD"] or "").replace(" ", "").strip()
+    if not smtp_email or not smtp_pass:
+        return False, "BREVO_API_KEY yoki SMTP_APP_PASSWORD sozlanmagan."
+
+    msg = MIMEText(body_text, "plain", "utf-8")
+    msg["Subject"] = subject
+    msg["From"] = smtp_email
+    msg["To"] = to_email
+    try:
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=7) as server:
+            server.starttls()
+            server.login(smtp_email, smtp_pass)
+            server.sendmail(smtp_email, [to_email], msg.as_string())
+        return True, "Kod emailga yuborildi!"
+    except Exception as e:
+        return False, f"SMTP xatosi: {e}"
+
+
+def login_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if "user_id" not in session:
+            return redirect(url_for("login"))
+        conn = get_db()
+        user = conn.execute("SELECT * FROM users WHERE id = ?", (session["user_id"],)).fetchone()
+        conn.close()
+        if not user or row_val(user, "is_banned", 0):
+            session.clear()
+            return redirect(url_for("login"))
+        return f(user, *args, **kwargs)
+
+    return decorated
+
+
+def admin_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if "user_id" not in session:
+            return redirect(url_for("login"))
+        conn = get_db()
+        user = conn.execute("SELECT * FROM users WHERE id = ?", (session["user_id"],)).fetchone()
+        conn.close()
+        if not is_user_admin(user):
+            return redirect(url_for("dashboard"))
+        return f(user, *args, **kwargs)
+
+    return decorated
+
+
+BASE_HTML = """
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ config.SITE_NAME }}</title>
+    <link rel="manifest" href="/manifest.json">
+    <meta name="theme-color" content="#0284c7">
+    <link rel="apple-touch-icon" href="/icon-192.png">
+    <style>
+        body { background:#070b14; color:#f8fafc; font-family:sans-serif; margin:0; padding-bottom:40px; }
+        .navbar { background:#0b1120; padding:14px 20px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; border-bottom:1px solid rgba(148,163,184,0.2); }
+        .brand { color:#38bdf8; font-weight:800; font-size:20px; text-decoration:none; }
+        .nav-links { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+        .nav-links a { color:#cbd5e1; text-decoration:none; font-size:13.5px; font-weight:600; }
+        .container { max-width:960px; margin:22px auto; padding:0 15px; }
+        .card { background:#111928; border:1px solid rgba(148,163,184,0.2); border-radius:14px; padding:18px; margin-bottom:16px; }
+        input, select { width:100%; padding:10px 12px; margin:6px 0 14px; background:#0b1120; border:1px solid rgba(148,163,184,0.3); border-radius:10px; color:#fff; box-sizing:border-box; }
+        .btn { display:inline-block; padding:10px 16px; border:none; border-radius:10px; font-weight:700; cursor:pointer; text-decoration:none; font-size:13.5px; }
+        .btn-primary { background:#2563eb; color:#fff; }
+        .btn-success { background:#059669; color:#fff; }
+        .btn-danger { background:#dc2626; color:#fff; }
+        .btn-sm { padding:7px 12px; font-size:12.5px; }
+        .alert { padding:12px 14px; border-radius:10px; margin-bottom:14px; font-weight:600; }
+        .alert-success { background:rgba(16,185,129,0.2); color:#6ee7b7; }
+        .alert-danger { background:rgba(239,68,68,0.2); color:#fca5a5; }
+        .alert-info { background:rgba(56,189,248,0.2); color:#7dd3fc; }
+        .task-item { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; padding:12px; border:1px solid rgba(148,163,184,0.2); border-radius:12px; margin-bottom:10px; }
+        .notif-item { padding:10px 12px; border-radius:10px; background:rgba(56,189,248,0.12); margin-bottom:8px; font-size:13.5px; }
+        .footer { text-align:center; color:#94a3b8; font-size:13px; margin-top:24px; }
+        .footer a { color:#38bdf8; text-decoration:none; }
+    </style>
+</head>
+<body>
+    <div class="navbar">
+        <a href="/" class="brand">⚡ {{ config.SITE_NAME }}</a>
+        <div class="nav-links">
+            {% if user %}
+                <a href="{{ url_for('dashboard') }}">Asosiy</a>
+                <a href="{{ url_for('earn') }}">Pul ishlash (+{{ config.WORKER_REWARD }})</a>
+                <a href="{{ url_for('advertise') }}">Buyurtma ({{ config.ADVERTISER_PRICE }})</a>
+                <a href="{{ url_for('wallet') }}">Hamyon</a>
+                <a href="{{ url_for('tg_connect') }}">TG Akkaunt</a>
+                <a href="{{ url_for('profile') }}">Akkaunt</a>
+                {% if show_admin %}<a href="{{ url_for('admin_panel') }}">Admin</a>{% endif %}
+                <a href="{{ url_for('logout') }}" style="color:#f87171;">Chiqish</a>
+            {% else %}
+                <a href="{{ url_for('login') }}">Kirish</a>
+                <a href="{{ url_for('register') }}">Ro'yxatdan o'tish</a>
+            {% endif %}
+            <a href="{{ url_for('privacy_policy') }}">Maxfiylik</a>
+        </div>
+    </div>
+    <div class="container">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+                {% for cat, m in messages %}
+                    <div class="alert alert-{{ cat }}">{{ m }}</div>
+                {% endfor %}
+            {% endif %}
+        {% endwith %}
+        {{ content | safe }}
+        <div class="footer">
+            {{ config.SITE_NAME }} &bull; <a href="{{ url_for('privacy_policy') }}">Maxfiylik siyosati</a>
+        </div>
+    </div>
+    <script>
+        if ("serviceWorker" in navigator) {
+            window.addEventListener("load", function () {
+                navigator.serviceWorker.register("/service-worker.js").catch(function () {});
+            });
+        }
+    </script>
+</body>
+</html>
+"""
+
+
+def render_page(html_body, user=None, **kwargs):
+    show_admin = is_user_admin(user)
+    inner = render_template_string(
+        html_body,
+        user=user,
+        show_admin=show_admin,
+        config=CONFIG,
+        platforms=PLATFORMS,
+        platform_dict=PLATFORM_DICT,
+        to_web_url=to_web_url,
+        normalize_task_link=normalize_task_link,
+        **kwargs,
+    )
+    return render_template_string(BASE_HTML, content=inner, user=user, show_admin=show_admin, config=CONFIG)
+
+
+@app.route("/manifest.json")
+def pwa_manifest():
+    manifest_data = """{
+  "name": "TopFollowFaster",
+  "short_name": "TopFollow",
+  "description": "Ijtimoiy tarmoqlarda obuna va faollik xizmati",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#070b14",
+  "theme_color": "#0284c7",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}"""
+    return Response(manifest_data, mimetype="application/manifest+json")
+
+
+@app.route("/service-worker.js")
+def pwa_service_worker():
+    sw_code = """const CACHE_NAME = "topfollowfaster-v1";
+self.addEventListener("install", (event) => {
+  self.skipWaiting();
+});
+self.addEventListener("activate", (event) => {
+  event.waitUntil(clients.claim());
+});
+self.addEventListener("fetch", (event) => {
+  if (event.request.method !== "GET") {
+    return;
+  }
+  event.respondWith(
+    fetch(event.request).catch(() => caches.match(event.request))
+  );
+});
+"""
+    return Response(sw_code, mimetype="application/javascript")
+
+
+@app.route("/icon-<int:size>.png")
+def pwa_icon(size):
+    if size not in (192, 512):
+        size = 192
+    if HAS_PIL:
+        img = Image.new("RGB", (size, size), color=(2, 132, 199))
+        draw = ImageDraw.Draw(img)
+        pad = size // 7
+        draw.rounded_rectangle(
+            [pad, pad, size - pad, size - pad],
+            radius=size // 5,
+            fill=(7, 11, 20),
+            outline=(56, 189, 248),
+            width=max(2, size // 64),
+        )
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        buf.seek(0)
+        return Response(buf.getvalue(), mimetype="image/png")
+    fallback_png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )
+    return Response(fallback_png, mimetype="image/png")
+
+
+@app.route("/privacy")
+def privacy_policy():
+    user = None
+    if "user_id" in session:
+        conn = get_db()
+        user = conn.execute("SELECT * FROM users WHERE id = ?", (session["user_id"],)).fetchone()
+        conn.close()
+    return render_page(
+        """
+        <div class="card">
+            <h2>Maxfiylik siyosati (Privacy Policy)</h2>
+            <p style="color:#cbd5e1;">
+                <b>{{ config.SITE_NAME }}</b> foydalanuvchilarga vazifalar bajarish, buyurtma joylashtirish va balansni boshqarish imkonini beradi.
+            </p>
+            <p style="color:#94a3b8;">
+                <b>Yig'iladigan ma'lumotlar:</b> email/foydalanuvchi nomi, ixtiyoriy ijtimoiy tarmoq ma'lumotlari, balans holati hamda hisob-kitob so'rovlari.
+            </p>
+            <p style="color:#94a3b8;">
+                <b>Xavfsizlik:</b> foydalanuvchi ma'lumotlari uchinchi shaxslarga sotilmaydi va faqat xizmat ishlashi uchun qo'llaniladi.
+            </p>
+        </div>
+        """,
+        user=user,
+    )
+
+
+@app.route("/")
+def index():
+    if "user_id" in session:
+        return redirect(url_for("dashboard"))
+    return render_page(
+        """
+        <div class="card" style="text-align:center; padding:36px;">
+            <h1>{{ config.SITE_NAME }}</h1>
+            <p style="color:#94a3b8;">Vazifalarni sayt orqali bajaring va balansga pul ishlang.</p>
+            <a href="{{ url_for('login') }}" class="btn btn-primary">Kirish</a>
+            <a href="{{ url_for('register') }}" class="btn btn-success">Ro'yxatdan o'tish</a>
+        </div>
+        """
+    )
+
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "").strip()
+        if not email or "@" not in email or len(password) < 4:
+            flash("To'g'ri email va kamida 4 belgili parol kiriting!", "danger")
+            return redirect(url_for("register"))
+        conn = get_db()
+        if conn.execute("SELECT id FROM users WHERE LOWER(email) = ?", (email,)).fetchone():
+            conn.close()
+            flash("Bu email allaqachon mavjud!", "info")
+            return redirect(url_for("login"))
+        base = "".join(ch for ch in email.split("@")[0] if ch.isalnum() or ch == "_")[:16] or "user"
+        username = base
+        idx = 1
+        while conn.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone():
+            username = f"{base}_{idx}"
+            idx += 1
+        is_adm = 1 if email == CONFIG["ADMIN_EMAIL"].lower() else 0
+        cur = conn.execute(
+            "INSERT INTO users (username, email, quick_token, password_hash, is_admin) VALUES (?, ?, ?, ?, ?)",
+            (username, email, generate_quick_token(), generate_password_hash(password), is_adm),
+        )
+        conn.commit()
+        conn.close()
+        session["user_id"] = cur.lastrowid
+        return redirect(url_for("dashboard"))
+    return render_page(
+        """
+        <div class="card" style="max-width:420px; margin:0 auto;">
+            <h2>Ro'yxatdan o'tish</h2>
+            <form method="POST">
+                <label>Email</label><input type="email" name="email" required>
+                <label>Parol</label><input type="password" name="password" required>
+                <button class="btn btn-primary" style="width:100%;">Ro'yxatdan o'tish</button>
+            </form>
+        </div>
+        """
+    )
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        identifier = request.form.get("identifier", "").strip().lower()
+        password = request.form.get("password", "").strip()
+        conn = get_db()
+        user = conn.execute("SELECT * FROM users WHERE LOWER(email)=? OR LOWER(username)=?", (identifier, identifier)).fetchone()
+        conn.close()
+        if user and check_password_hash(user["password_hash"], password):
+            session["user_id"] = user["id"]
+            return redirect(url_for("dashboard"))
+        flash("Email yoki parol noto'g'ri!", "danger")
+    return render_page(
+        """
+        <div class="card" style="max-width:420px; margin:0 auto;">
+            <h2>Kirish</h2>
+            <form method="POST">
+                <label>Email yoki username</label><input type="text" name="identifier" required>
+                <label>Parol</label><input type="password" name="password" required>
+                <button class="btn btn-success" style="width:100%;">Kirish</button>
+            </form>
+            <div style="margin-top:12px;"><a href="{{ url_for('forgot_password') }}" style="color:#fbbf24;">Parolni unutdingizmi?</a></div>
+        </div>
+        """
+    )
+
+
+@app.route("/forgot-password", methods=["GET", "POST"])
+def forgot_password():
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+        conn = get_db()
+        user = conn.execute("SELECT * FROM users WHERE LOWER(email) = ?", (email,)).fetchone()
+        if not user:
+            conn.close()
+            flash("Email topilmadi!", "danger")
+            return redirect(url_for("forgot_password"))
+        code = f"{random.randint(100000, 999999)}"
+        conn.execute("UPDATE users SET reset_code=?, reset_expires=? WHERE id=?", (code, int(time.time()) + 600, user["id"]))
+        conn.commit()
+        conn.close()
+        ok, msg = send_reset_email(email, code)
+        session["reset_email"] = email
+        flash(msg, "success" if ok else "danger")
+        return redirect(url_for("reset_password"))
+    return render_page(
+        """
+        <div class="card" style="max-width:420px; margin:0 auto;">
+            <h2>Parolni tiklash</h2>
+            <form method="POST">
+                <label>Email</label><input type="email" name="email" required>
+                <button class="btn btn-primary" style="width:100%;">Kod yuborish</button>
+            </form>
+        </div>
+        """
+    )
+
+
+@app.route("/reset-password", methods=["GET", "POST"])
+def reset_password():
+    saved_email = session.get("reset_email", "")
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+        code = request.form.get("code", "").strip()
+        new_password = request.form.get("new_password", "").strip()
+        conn = get_db()
+        user = conn.execute("SELECT * FROM users WHERE LOWER(email) = ?", (email,)).fetchone()
+        if not user or code != row_val(user, "reset_code", "") or int(time.time()) > int(row_val(user, "reset_expires", 0) or 0):
+            conn.close()
+            flash("Kod noto'g'ri yoki eskirgan!", "danger")
+            return redirect(url_for("reset_password"))
+        conn.execute("UPDATE users SET password_hash=?, reset_code='', reset_expires=0 WHERE id=?", (generate_password_hash(new_password), user["id"]))
+        conn.commit()
+        conn.close()
+        flash("Parol yangilandi!", "success")
+        return redirect(url_for("login"))
+    return render_page(
+        """
+        <div class="card" style="max-width:420px; margin:0 auto;">
+            <h2>Yangi parol</h2>
+            <form method="POST">
+                <label>Email</label><input type="email" name="email" value="{{ saved_email }}" required>
+                <label>6 xonali kod</label><input type="text" name="code" required>
+                <label>Yangi parol</label><input type="password" name="new_password" required>
+                <button class="btn btn-success" style="width:100%;">Saqlash</button>
+            </form>
+        </div>
+        """,
+        saved_email=saved_email,
+    )
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("index"))
+
+
+@app.route("/dashboard")
+@login_required
+def dashboard(user):
+    conn = get_db()
+    notifs = conn.execute("SELECT * FROM notifications ORDER BY id DESC LIMIT 5").fetchall()
+    conn.close()
+    tg_sess = row_val(user, "tg_session_string", "")
+    tg_nick = row_val(user, "tg_nick", "")
+    tg_status = tg_nick if tg_sess else "Ulanmagan"
+    return render_page(
+        """
+        <div class="card">
+            <h2>Salom, {{ user.username }}!</h2>
+            <p>Ishlangan balans: <b>{{ user.work_balance }} so'm</b> | Reklama balansi: <b>{{ user.ad_balance }} so'm</b></p>
+            <p>Telegram akkaunt: <b>{{ tg_status }}</b></p>
+            <a href="{{ url_for('earn') }}" class="btn btn-success">Pul ishlash</a>
+            <a href="{{ url_for('advertise') }}" class="btn btn-primary">Buyurtma berish</a>
+            <a href="{{ url_for('tg_connect') }}" class="btn btn-primary">TG Akkaunt ulash</a>
+        </div>
+        {% if notifs %}
+        <div class="card">
+            <h3>Bildirishnomalar (Zayavkalar)</h3>
+            {% for n in notifs %}<div class="notif-item">{{ n.message }}</div>{% endfor %}
+        </div>
+        {% endif %}
+        """,
+        user=user,
+        notifs=notifs,
+        tg_status=tg_status,
+    )
+
+
+def _save_connected_tg(user_id, phone, display_name, session_str):
+    conn = get_db()
+    conn.execute(
+        "UPDATE users SET tg_phone=?, tg_session_string=?, tg_nick=? WHERE id=?",
+        (phone, session_str, display_name, user_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+@app.route("/tg-connect", methods=["GET", "POST"])
+@login_required
+def tg_connect(user):
+    if not CONFIG["TG_API_ID"] or not CONFIG["TG_API_HASH"]:
+        flash("Serverda TG_API_ID va TG_API_HASH sozlanmagan!", "danger")
+        return redirect(url_for("dashboard"))
+
+    _cleanup_pending_tg()
+
+    if request.method == "POST":
+        step = request.form.get("step", "send_code")
+
+        if step == "disconnect":
+            conn = get_db()
+            conn.execute("UPDATE users SET tg_phone='', tg_session_string='', tg_nick='' WHERE id=?", (user["id"],))
+            conn.commit()
+            conn.close()
+            flash("Telegram akkaunt uzildi!", "info")
+            return redirect(url_for("tg_connect"))
+
+        if step == "send_code":
+            phone = "".join(str(request.form.get("phone", "")).split())
+            if not phone:
+                flash("Telefon raqamni kiriting (+998...)", "d
