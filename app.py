@@ -1007,3 +1007,426 @@ def tg_connect(user):
             phone = "".join(str(request.form.get("phone", "")).split())
             if not phone:
                 flash("Telefon raqamni kiriting (+998...)", "d
+auth_id=auth_id,
+                    phone=phone,
+                )
+            except Exception as e:
+                flash(f"Kod yuborishda xato: {e}", "danger")
+                return redirect(url_for("tg_connect"))
+
+        if step == "verify_code":
+            auth_id = request.form.get("auth_id", "").strip()
+            code = "".join(str(request.form.get("code", "")).split())
+            entry = _PENDING_TG.get(auth_id)
+            phone = entry["phone"] if entry else ""
+            try:
+                status, info, sess = run_tg(_submit_tg_code(auth_id, code))
+                if status == "ok":
+                    _save_connected_tg(user["id"], phone, info, sess)
+                    flash(f"Telegram akkaunt ulandi: {info}", "success")
+                    return redirect(url_for("tg_connect"))
+                if status == "2fa_needed":
+                    flash("Bu akkauntda 2FA (ikki bosqichli parol) yoqilgan. 2FA parolni kiriting.", "info")
+                    return render_page(
+                        """
+                        <div class="card" style="max-width:480px; margin:0 auto;">
+                            <h2>2FA Parolni Kiriting</h2>
+                            <p style="color:#94a3b8;"><b>{{ phone }}</b> akkauntida 2FA parol aniqlondi.</p>
+                            <form method="POST">
+                                <input type="hidden" name="step" value="verify_2fa">
+                                <input type="hidden" name="auth_id" value="{{ auth_id }}">
+                                <label>2FA parol</label>
+                                <input type="password" name="password_2fa" placeholder="2FA parolingiz" required autofocus>
+                                <button class="btn btn-success" style="width:100%;">2FA bilan ulash</button>
+                            </form>
+                            <div style="margin-top:12px;"><a href="{{ url_for('tg_connect') }}" style="color:#94a3b8;">Qaytadan boshlash</a></div>
+                        </div>
+                        """,
+                        user=user,
+                        auth_id=auth_id,
+                        phone=phone,
+                    )
+                flash(info, "danger")
+                return redirect(url_for("tg_connect"))
+            except Exception as e:
+                flash(f"Kod tekshirishda xato: {e}", "danger")
+                return redirect(url_for("tg_connect"))
+
+        if step == "verify_2fa":
+            auth_id = request.form.get("auth_id", "").strip()
+            password_2fa = request.form.get("password_2fa", "").strip()
+            entry = _PENDING_TG.get(auth_id)
+            phone = entry["phone"] if entry else ""
+            try:
+                status, info, sess = run_tg(_submit_tg_2fa(auth_id, password_2fa))
+                if status == "ok":
+                    _save_connected_tg(user["id"], phone, info, sess)
+                    flash(f"Telegram akkaunt ulandi: {info}", "success")
+                else:
+                    flash(info, "danger")
+            except Exception as e:
+                flash(f"2FA tekshirishda xato: {e}", "danger")
+            return redirect(url_for("tg_connect"))
+
+    tg_sess = row_val(user, "tg_session_string", "")
+    tg_nick = row_val(user, "tg_nick", "")
+    tg_phone = row_val(user, "tg_phone", "")
+    return render_page(
+        """
+        <div class="card" style="max-width:480px; margin:0 auto;">
+            <h2>Telegram Akkauntni Ulash</h2>
+            <p style="color:#94a3b8;">
+                Ulangan Telegram akkauntingiz orqali sayt guruh yoki kanalga qo‘shilganingizni tekshiradi.
+                Agar akkauntingizda 2FA yoqilgan bo‘lsa, kod kiritilgach alohida so‘raladi.
+            </p>
+            {% if tg_sess %}
+                <div class="alert alert-success">Ulangan akkaunt: <b>{{ tg_nick or tg_phone }}</b></div>
+                <form method="POST">
+                    <input type="hidden" name="step" value="disconnect">
+                    <button class="btn btn-danger">Akkauntni uzish</button>
+                </form>
+            {% else %}
+                <form method="POST">
+                    <input type="hidden" name="step" value="send_code">
+                    <label>Telefon raqam (+998...)</label>
+                    <input type="text" name="phone" value="{{ tg_phone }}" placeholder="+998901234567" required>
+                    <button class="btn btn-primary" style="width:100%;">Kod yuborish</button>
+                </form>
+            {% endif %}
+        </div>
+        """,
+        user=user,
+        tg_sess=tg_sess,
+        tg_nick=tg_nick,
+        tg_phone=tg_phone,
+    )
+
+
+@app.route("/profile", methods=["GET", "POST"])
+@login_required
+def profile(user):
+    if request.method == "POST":
+        raw_ig = request.form.get("ig_link", "").strip()
+        nick, full_link = parse_ig_link_or_nick(raw_ig)
+        conn = get_db()
+        conn.execute(
+            "UPDATE users SET ig_link=?, ig_nick=? WHERE id=?",
+            (full_link, ("@" + nick) if nick else "", user["id"]),
+        )
+        conn.commit()
+        conn.close()
+        flash("Instagram akkaunt ma'lumoti saqlandi!", "success")
+        return redirect(url_for("profile"))
+
+    ig_val = row_val(user, "ig_link", "") or row_val(user, "ig_nick", "")
+    return render_page(
+        """
+        <div class="card">
+            <h2>Instagram Akkaunt</h2>
+            <p style="color:#94a3b8;">Vazifalarni tekshirish uchun foydalanadigan Instagram username yoki havolangizni kiriting.</p>
+            <form method="POST">
+                <label>Instagram username yoki havola</label>
+                <input type="text" name="ig_link" value="{{ ig_val }}" placeholder="https://www.instagram.com/username/">
+                <button class="btn btn-success">Saqlash</button>
+            </form>
+        </div>
+        """,
+        user=user,
+        ig_val=ig_val,
+    )
+
+
+@app.route("/earn")
+@login_required
+def earn(user):
+    conn = get_db()
+    tasks = conn.execute(
+        """
+        SELECT * FROM tasks
+        WHERE status='active' AND completed_count < target_count
+          AND id NOT IN (SELECT task_id FROM completions WHERE user_id=?)
+        ORDER BY id DESC
+        """,
+        (user["id"],),
+    ).fetchall()
+    notifs = conn.execute("SELECT * FROM notifications ORDER BY id DESC LIMIT 4").fetchall()
+    conn.close()
+    return render_page(
+        """
+        {% if notifs %}
+        <div class="card">
+            <h3>Yangi reklama zayavkalari</h3>
+            {% for n in notifs %}<div class="notif-item">{{ n.message }}</div>{% endfor %}
+        </div>
+        {% endif %}
+        <div class="card">
+            <h2>Vazifalar</h2>
+            {% for t in tasks %}
+            <div class="task-item">
+                <div>
+                    <b>{{ t.title }}</b> <small style="color:#94a3b8;">({{ t.completed_count }}/{{ t.target_count }})</small>
+                </div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                    <a href="{{ normalize_task_link(t.platform, t.link) }}" target="_blank" rel="noopener noreferrer" onclick="fetch('/start_task/{{ t.id }}',{method:'POST'})" class="btn btn-primary btn-sm">1. Saytga o'tish</a>
+                    <a href="{{ url_for('consent_verify', task_id=t.id) }}" class="btn btn-success btn-sm">2. Tasdiqlash (+{{ t.reward_per_action }})</a>
+                </div>
+            </div>
+            {% else %}
+            <p style="color:#94a3b8;">Hozircha vazifalar yo'q.</p>
+            {% endfor %}
+        </div>
+        """,
+        user=user,
+        tasks=tasks,
+        notifs=notifs,
+    )
+
+
+@app.route("/start_task/<int:task_id>", methods=["POST"])
+@login_required
+def start_task(user, task_id):
+    started = session.get("started_tasks", {})
+    started[str(task_id)] = time.time()
+    session["started_tasks"] = started
+    return {"ok": True}
+
+
+@app.route("/verify_task/<int:task_id>", methods=["GET", "POST"])
+@login_required
+def consent_verify(user, task_id):
+    conn = get_db()
+    task = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if not task or task["status"] != "active" or task["completed_count"] >= task["target_count"]:
+        conn.close()
+        flash("Vazifa tugagan!", "danger")
+        return redirect(url_for("earn"))
+
+    if request.method == "POST":
+        if task["platform"] in ("telegram_group", "telegram_channel"):
+            if not row_val(user, "tg_session_string", ""):
+                conn.close()
+                flash("Avval Telegram akkauntingizni ulang!", "danger")
+                return redirect(url_for("tg_connect"))
+            if not verify_account_exists(task["platform"], row_val(user, "tg_nick", ""), user=user, task_link=task["link"]):
+                conn.close()
+                flash("Ulangan Telegram akkauntingiz guruh yoki kanalda topilmadi!", "danger")
+                return redirect(url_for("earn"))
+        else:
+            raw_ig = request.form.get("ig_link", "").strip() or (row_val(user, "ig_link", "") or row_val(user, "ig_nick", ""))
+            nick, full_link = parse_ig_link_or_nick(raw_ig)
+            if not nick:
+                conn.close()
+                flash("Tasdiqlash uchun Instagram username yoki havolangizni kiriting!", "danger")
+                return redirect(url_for("consent_verify", task_id=task_id))
+            conn.execute(
+                "UPDATE users SET ig_link=?, ig_nick=? WHERE id=?",
+                (full_link, "@" + nick, user["id"]),
+            )
+            conn.commit()
+            if not verify_account_exists(task["platform"], nick, user=user, task_link=task["link"]):
+                conn.close()
+                flash("Akkaunt tekshiruvdan o'tmadi!", "danger")
+                return redirect(url_for("earn"))
+
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("INSERT INTO completions (user_id, task_id, reward) VALUES (?, ?, ?)", (user["id"], task_id, task["reward_per_action"]))
+            new_cnt = task["completed_count"] + 1
+            conn.execute("UPDATE tasks SET completed_count=?, status=? WHERE id=?", (new_cnt, "completed" if new_cnt >= task["target_count"] else "active", task_id))
+            conn.execute("UPDATE users SET work_balance = work_balance + ? WHERE id=?", (task["reward_per_action"], user["id"]))
+            conn.commit()
+            flash(f"+{task['reward_per_action']} so'm balansga qo'shildi!", "success")
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            flash("Bu vazifa allaqachon bajarilgan!", "danger")
+        finally:
+            conn.close()
+        return redirect(url_for("earn"))
+
+    conn.close()
+    is_tg_task = task["platform"] in ("telegram_group", "telegram_channel")
+    tg_nick = row_val(user, "tg_nick", "") or "Ulanmagan"
+    ig_val = row_val(user, "ig_link", "") or row_val(user, "ig_nick", "")
+    return render_page(
+        """
+        <div class="card" style="max-width:480px; margin:0 auto;">
+            <h2>Vazifani Tasdiqlash</h2>
+            <p style="color:#94a3b8;">
+                Vazifa: <b>{{ task.title }}</b><br>
+                {% if is_tg_task %}
+                    Ulangan Telegram akkauntingiz (<b>{{ tg_nick }}</b>) orqali guruh/kanalga qo‘shilganingiz tekshiriladi.
+                {% else %}
+                    Sahifaga obuna bo‘lgan akkauntingiz username yoki havolasini ko‘rsating.
+                {% endif %}
+            </p>
+            <form method="POST">
+                {% if not is_tg_task %}
+                    <label>Sizning Instagram username yoki havolangiz</label>
+                    <input type="text" name="ig_link" value="{{ ig_val }}" required placeholder="https://www.instagram.com/username/">
+                {% endif %}
+                <button class="btn btn-success" style="width:100%;">Tasdiqlash</button>
+            </form>
+        </div>
+        """,
+        user=user,
+        task=task,
+        is_tg_task=is_tg_task,
+        tg_nick=tg_nick,
+        ig_val=ig_val,
+    )
+
+
+@app.route("/advertise", methods=["GET", "POST"])
+@login_required
+def advertise(user):
+    if request.method == "POST":
+        platform = request.form.get("platform")
+        title = request.form.get("title", "").strip()
+        link = request.form.get("link", "").strip()
+        try:
+            count = int(request.form.get("count", 0))
+        except ValueError:
+            count = 0
+        total_cost = count * CONFIG["ADVERTISER_PRICE"]
+        if count < 1 or total_cost > user["ad_balance"] or not link.startswith("http"):
+            flash("Ma'lumot yoki balansni tekshiring!", "danger")
+            return redirect(url_for("advertise"))
+        conn = get_db()
+        conn.execute("UPDATE users SET ad_balance = ad_balance - ? WHERE id=?", (total_cost, user["id"]))
+        cur = conn.execute(
+            "INSERT INTO tasks (owner_id, platform, title, link, target_count, price_per_action, reward_per_action) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (user["id"], platform, title, link, count, CONFIG["ADVERTISER_PRICE"], CONFIG["WORKER_REWARD"]),
+        )
+        conn.execute("INSERT INTO notifications (message, task_id) VALUES (?, ?)", (f"Yangi zayafka: '{title}' ({count} ta)", cur.lastrowid))
+        conn.commit()
+        conn.close()
+        flash("Reklama qo'shildi va bildirishnoma yuborildi!", "success")
+        return redirect(url_for("advertise"))
+
+    return render_page(
+        """
+        <div class="card">
+            <h2>Buyurtma berish (Balans: {{ user.ad_balance }} so'm)</h2>
+            <form method="POST">
+                <label>Tarmoq</label>
+                <select name="platform">{% for k, n in platforms %}<option value="{{ k }}">{{ n }}</option>{% endfor %}</select>
+                <label>Sarlavha</label><input type="text" name="title" required>
+                <label>Havola</label><input type="url" name="link" required placeholder="https://...">
+                <label>Soni (1 tasi {{ config.ADVERTISER_PRICE }} so'm)</label><input type="number" name="count" min="1" required>
+                <button class="btn btn-primary">Buyurtma berish</button>
+            </form>
+        </div>
+        """,
+        user=user,
+    )
+
+
+@app.route("/wallet", methods=["GET", "POST"])
+@login_required
+def wallet(user):
+    if request.method == "POST":
+        action = request.form.get("action")
+        try:
+            amount = int(request.form.get("amount", 0))
+        except ValueError:
+            amount = 0
+        conn = get_db()
+        if action == "deposit" and amount >= CONFIG["MIN_DEPOSIT"]:
+            receipt = request.files.get("receipt")
+            saved = ""
+            if receipt and receipt.filename and allowed_receipt(receipt.filename):
+                ext = receipt.filename.rsplit(".", 1)[1].lower()
+                saved = secure_filename(f"u{user['id']}_{int(time.time())}.{ext}")
+                receipt.save(os.path.join(RECEIPT_UPLOAD_DIR, saved))
+            conn.execute("INSERT INTO transactions (user_id, tx_type, amount, details, receipt_file) VALUES (?, 'deposit', ?, 'Chek', ?)", (user["id"], amount, saved))
+            conn.commit()
+            flash("Deposit so'rovi yuborildi!", "success")
+        elif action == "withdraw" and amount >= CONFIG["MIN_WITHDRAW"] and amount <= user["work_balance"]:
+            card = request.form.get("card", "").strip()
+            conn.execute("UPDATE users SET work_balance = work_balance - ? WHERE id=?", (amount, user["id"]))
+            conn.execute("INSERT INTO transactions (user_id, tx_type, amount, details) VALUES (?, 'withdraw', ?, ?)", (user["id"], amount, card))
+            conn.commit()
+            flash("Chiqarish so'rovi yuborildi!", "success")
+        else:
+            flash("Summa yoki balans noto'g'ri!", "danger")
+        conn.close()
+        return redirect(url_for("wallet"))
+
+    return render_page(
+        """
+        <div class="card">
+            <h3>Hisobni to'ldirish (Karta: {{ config.CARD_NUMBER }})</h3>
+            <form method="POST" enctype="multipart/form-data">
+                <input type="hidden" name="action" value="deposit">
+                <label>Summa</label><input type="number" name="amount" min="{{ config.MIN_DEPOSIT }}" required>
+                <label>Chek fayl</label><input type="file" name="receipt">
+                <button class="btn btn-primary">Yuborish</button>
+            </form>
+        </div>
+        <div class="card">
+            <h3>Pul chiqarish (Balans: {{ user.work_balance }} so'm)</h3>
+            <form method="POST">
+                <input type="hidden" name="action" value="withdraw">
+                <label>Summa (Min {{ config.MIN_WITHDRAW }})</label><input type="number" name="amount" min="{{ config.MIN_WITHDRAW }}" required>
+                <label>Karta</label><input type="text" name="card" required>
+                <button class="btn btn-success">Chiqarish</button>
+            </form>
+        </div>
+        """,
+        user=user,
+    )
+
+
+@app.route("/uploads/receipts/<path:filename>")
+@login_required
+def get_receipt_file(user, filename):
+    return send_from_directory(RECEIPT_UPLOAD_DIR, os.path.basename(filename))
+
+
+@app.route("/admin", methods=["GET", "POST"])
+@admin_required
+def admin_panel(user):
+    conn = get_db()
+    if request.method == "POST":
+        tx_id = request.form.get("tx_id")
+        decision = request.form.get("decision")
+        tx = conn.execute("SELECT * FROM transactions WHERE id=? AND status='pending'", (tx_id,)).fetchone()
+        if tx:
+            if decision == "approve":
+                conn.execute("UPDATE transactions SET status='approved' WHERE id=?", (tx_id,))
+                if tx["tx_type"] == "deposit":
+                    conn.execute("UPDATE users SET ad_balance = ad_balance + ? WHERE id=?", (tx["amount"], tx["user_id"]))
+            elif decision == "reject":
+                conn.execute("UPDATE transactions SET status='rejected' WHERE id=?", (tx_id,))
+                if tx["tx_type"] == "withdraw":
+                    conn.execute("UPDATE users SET work_balance = work_balance + ? WHERE id=?", (tx["amount"], tx["user_id"]))
+            conn.commit()
+        return redirect(url_for("admin_panel"))
+
+    pending = conn.execute("SELECT t.*, u.username FROM transactions t JOIN users u ON t.user_id=u.id WHERE t.status='pending'").fetchall()
+    conn.close()
+    return render_page(
+        """
+        <div class="card">
+            <h2>Admin panel</h2>
+            {% for tx in pending %}
+            <div class="task-item">
+                <span>{{ tx.username }} — {{ tx.tx_type }} — {{ tx.amount }} so'm</span>
+                <form method="POST" style="display:flex; gap:6px; margin:0;">
+                    <input type="hidden" name="tx_id" value="{{ tx.id }}">
+                    <button name="decision" value="approve" class="btn btn-success btn-sm">Tasdiqlash</button>
+                    <button name="decision" value="reject" class="btn btn-danger btn-sm">Rad etish</button>
+                </form>
+            </div>
+            {% else %}<p style="color:#94a3b8;">So'rovlar yo'q.</p>{% endfor %}
+        </div>
+        """,
+        user=user,
+        pending=pending,
+    )
+
+
+init_db()
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
